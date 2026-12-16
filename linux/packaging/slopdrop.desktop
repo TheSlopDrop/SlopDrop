@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=slopDrop
+GenericName=File Sharing
+Comment=Drop files to nearby phones, PCs and Macs over Wi-Fi, found over Bluetooth
+Exec=slopdrop
+Icon=slopdrop
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=slopdrop;share;send;receive;wifi;bluetooth;files;drop;

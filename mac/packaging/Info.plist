@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>slopDrop</string>
+  <key>CFBundleDisplayName</key><string>slopDrop</string>
+  <key>CFBundleIdentifier</key><string>com.slopdrop.mac</string>
+  <key>CFBundleExecutable</key><string>slopDrop</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>slopDrop finds nearby devices and asks them to accept your files over Bluetooth.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>slopDrop sends files directly to a nearby device over a temporary Wi-Fi network.</string>
+  <key>NSLocationUsageDescription</key>
+  <string>macOS requires Location access before an app can find Wi-Fi networks. Your location is not used or stored.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>macOS requires Location access before an app can find Wi-Fi networks. Your location is not used or stored.</string>
+</dict>
+</plist>
