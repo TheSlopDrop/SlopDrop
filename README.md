@@ -19,7 +19,7 @@ The receiver accepts each transfer, and nobody types a password.
 | **Linux** | Yes | Yes | Yes |
 | **Mac** | Yes | Yes | No |
 
-A Mac can join a Wi-Fi network but can't create one, so two Macs can't connect to each other.
+A Mac can join a Wi-Fi network but can't create one, so two Macs can't connect to each other (Just use airdrop bro).
 
 ## Project status
 
