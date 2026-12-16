@@ -11,6 +11,12 @@ The receiver accepts each transfer, and nobody types a password.
 
 **[Download](../../releases)** (Linux) · **[Install](docs/INSTALL.md)** · **[User guide](docs/USAGE.md)** · **[Troubleshooting](docs/TROUBLESHOOTING.md)**
 
+
+## Orchestrator Note
+
+This is probably the only thing I'm gonna genuinely write here (for now at least), I don't know how to code yet "hence the orchestrator" but I was frustrated with the file sharing scene so as a sane guy would do I just slopped something and now sharing the working version with everyone. I'd be happy if it helped someone out there and if you like the idea, feel free to get your sl-- agent make it better.
+Thx
+
 ## What works with what
 
 | From \ To | Android | Linux | Mac |
@@ -31,10 +37,6 @@ A Mac can join a Wi-Fi network but can't create one, so two Macs can't connect t
 
 Folder transfers have not yet been tested between real devices. Please [report what you find](../../issues).
 
-## Orchestrator Note
-
-This is probably the only thing I'm gonna genuinely write here (for now at least), I don't know how to code yet "hence the orchestrator" but I was frustrated with the file sharing scene so as a sane guy would do I just slopped something and now sharing the working version with everyone. I'd be happy if it helped someone out there and if you like the idea, feel free to get your sl-- agent make it better.
-Thx
 
 ## Project layout
 
