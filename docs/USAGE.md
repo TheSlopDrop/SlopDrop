@@ -12,7 +12,7 @@ Files are saved in `Downloads/slopDrop`. On Android you can pick another folder.
 
 
 <img src="images/accept.png" alt="Receive screen" width="500">
-<img src="images/hero_receive.png" alt="Receive screen" width="500">
+<img src="images/hero_receive.png" alt="Receive screen" width="300">
 
 
 ## Send
@@ -26,7 +26,7 @@ You can also choose the files first:
 * **Any:** add files or a folder on the **Send** screen, then tap the device.
 
 
-<img src="images/hero_sending.png" alt="Send screen with files selected" width="500">
+<img src="images/hero_sending.png" alt="Send screen with files selected" width="300">
 
 
 You can cancel from either side. Folders keep their subfolders; hidden files and empty folders are skipped.
