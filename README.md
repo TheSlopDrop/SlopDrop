@@ -4,7 +4,7 @@
 
 <div style="display: flex; gap: 5px;">
   <img src="docs/images/hero.png" width="300">
-  <img src="docs/images/file_transfer.png" width="500">
+  <img src="docs/images/file_transfer.png" width="450">
 </div>
 
 
