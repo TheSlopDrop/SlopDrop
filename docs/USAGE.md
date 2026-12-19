@@ -9,9 +9,10 @@ Turn on Wi-Fi and Bluetooth on both devices and keep them close together.
 
 Files are saved in `Downloads/slopDrop`. On Android you can pick another folder.
 
-<!-- SCREENSHOT 2: docs/images/receive.png
-![Receive screen](images/receive.png)
--->
+
+![Receive screen](images/accept.png)
+![Receive screen](images/hero_receive.png)
+
 
 ## Send
 Fastest way: open slopDrop, tap the receiving device, pick the files. Sending starts as soon as you have picked them;
@@ -23,9 +24,9 @@ You can also choose the files first:
 * **Linux:** use **Open with > slopDrop**, or run `slopdrop FILE...`, then click the device.
 * **Any:** add files or a folder on the **Send** screen, then tap the device.
 
-<!-- SCREENSHOT 3: docs/images/send.png
-![Send screen with files selected](images/send.png)
--->
+
+![Send screen with files selected](images/hero_sending.png)
+
 
 You can cancel from either side. Folders keep their subfolders; hidden files and empty folders are skipped.
 Update all devices, as older versions receive folder contents without the folders.
@@ -39,9 +40,8 @@ Update all devices, as older versions receive folder contents without the folder
 | Mac | Drop onto the slopDrop window. |
 | Android | In split screen, drag files from another app onto slopDrop. Use **Add folder** for folders. |
 
-<!-- SCREENSHOT 4: docs/images/drag-drop.png
-![Drag and drop window](images/drag-drop.png)
--->
+
+![Drag and drop window](images/drag_and_drop.png)
 
 ## Wi-Fi band
 **Auto** is right for most people. Choose 2.4 GHz if 5 GHz fails to connect.
