@@ -246,11 +246,11 @@ private fun sendStream(ctx: Context, sock: Socket, items: List<Item>, cb: Callba
     // Every byte is on its way: show 100% now instead of sitting at 99% while the receiver finishes.
     meter.update(total, true)
     cb.status("Finishing…")
-    // The receiver's "got it". Wait in short slices so Cancel still works. A timeout or a hang-up without the byte is not
-    // an error: all the data was sent, and a receiver that leaves the Wi-Fi quickly can lose its own ack.
-    var ack = 1
+    // The receiver's "got it". Wait in short slices so Cancel still works. Without it we can't claim success: a receiver
+    // that fails to save the last file also just hangs up. (Every receiver stays connected until we have read it.)
+    var ack = -1
     sock.soTimeout = 300
-    val ackEnd = System.currentTimeMillis() + 20_000
+    val ackEnd = System.currentTimeMillis() + 60_000     // it may still be writing to a slow card
     val ins = sock.getInputStream()
     while (System.currentTimeMillis() < ackEnd) {
         if (cancelled()) throw Cancel()
@@ -259,6 +259,8 @@ private fun sendStream(ctx: Context, sock: Socket, items: List<Item>, cb: Callba
         catch (_: Exception) { break }
     }
     if (ack == TCP_CANCEL) throw PeerCancel()
+    if (ack != 1) throw ShareError("Everything was sent, but the other device didn't confirm it saved the files. " +
+        "Check there before deleting anything.")
     return meter.summary()
 }
 
@@ -270,6 +272,7 @@ private fun recvStream(ctx: Context, prefs: Prefs, sock: Socket, cb: Callbacks, 
     val names = ArrayList<String>()
     val sizes = ArrayList<Long>()
     repeat(n) { names.add(din.readStr()); sizes.add(din.readLong()) }
+    if (sizes.any { it < 0 }) throw ShareError("The sender sent a bad file list.")
     val meter = Meter(cb, sizes.sum())
     var got = 0L
     for (i in 0 until n) {
@@ -388,6 +391,7 @@ class Sender(
     @Volatile private var declined = false
     @Volatile private var peerCancelled = false     // the receiver pressed Cancel
     @Volatile private var advError: String? = null
+    @Volatile private var talkFailed = false        // the direct Bluetooth connection didn't work
     @Volatile private var client: Socket? = null
     private val radio = BleRadio(ctx)
     @Volatile private var gattClient: GattClient? = null
@@ -439,7 +443,7 @@ class Sender(
         val g = GattClient(ctx, peer.mac)
         gattClient = g
         if (cancelled) { g.close(); return }
-        if (!g.open(8000) || !g.write(offer.toBytes())) return   // the broadcast fallback is already running
+        if (!g.open(8000) || !g.write(offer.toBytes())) { talkFailed = true; return }   // phones also hear the broadcast
         val end = System.currentTimeMillis() + 150_000
         var accepted = false
         // keep listening after "accepted" until the Wi-Fi connection exists: the receiver can still cancel
@@ -489,7 +493,12 @@ class Sender(
             }
             val sock = acceptClient(hot.server, hot.link.token, 150_000, { cancelled },
                 { if (declined) DECLINED else if (peerCancelled) PEER_CANCELLED
-                  else if (hot.state == 3) (hot.error ?: "Wi-Fi Direct didn't start. Make sure Wi-Fi is on.") else advError },
+                  else if (hot.state == 3) (hot.error ?: "Wi-Fi Direct didn't start. Make sure Wi-Fi is on.")
+                  else if (peer.plat == Wire.PC) advError
+                  // a Mac only hears us over the direct connection; a phone also hears the broadcast
+                  else if (talkFailed && (peer.plat == Wire.MAC || advError != null))
+                      "Couldn't reach ${peer.name} over Bluetooth. Keep it on Receive, close by."
+                  else null },
                 "${peer.name} didn't connect. It may have declined, or its Wi-Fi couldn't join this phone's " +
                     "network – try again with the devices closer together.")
             client = sock
@@ -538,7 +547,15 @@ class Receiver(
     private val ask: (String, (Boolean) -> Unit) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
-    private val rid = randomHex(4)
+    private companion object {
+        /** One id per app run, so turning receiving off and on doesn't list this phone twice on the sender. */
+        val RID = randomHex(4)
+        @Volatile var directFailures = 0
+    }
+
+    private val rid = RID
+    @Volatile private var activeDirect: DirectJoin? = null
+    val isBusy: Boolean get() = busy
     private val radio = BleRadio(ctx)
     private val ignored = HashSet<String>()
     private val wm = ctx.applicationContext.getSystemService(WifiManager::class.java)
@@ -588,6 +605,7 @@ class Receiver(
         gatt?.close(); gatt = null
         try { activeSock?.close() } catch (_: Exception) {}
         activeJoin?.leave()
+        activeDirect?.leave()
         spec?.cool(); spec = null
     }
 
@@ -607,7 +625,7 @@ class Receiver(
             spec = try { Hotspot(ctx, if (o.five) prefs.band else 2, o.seed).also { it.warm() } } catch (e: Exception) { null }
         }
         ask(o.name) { yes ->
-            if (sessionCancelled) return@ask
+            if (stopped || sessionCancelled) return@ask
             if (yes) {
                 gatt?.setValue(byteArrayOf(GattIds.ACCEPT.toByte()))
                 Thread { session(o) }.start()
@@ -636,6 +654,7 @@ class Receiver(
             } else {
                 gatt?.setValue(byteArrayOf(GattIds.CANCEL.toByte()))
                 activeJoin?.leave()                  // wake a join that is still waiting
+                activeDirect?.leave()
             }
             cb.status("Cancelled. Waiting for a sender…")
             if (!sessionRunning) main.post { resume() }
@@ -649,6 +668,7 @@ class Receiver(
         dismissAsk()
         spec?.cool(); spec = null
         activeJoin?.leave()
+        activeDirect?.leave()
         try { activeSock?.close() } catch (_: Exception) {}
         cb.status("The sender cancelled.")
         if (!sessionRunning) resume()     // the session isn't running, so nobody else will re-listen
@@ -678,16 +698,18 @@ class Receiver(
                 sock = acceptClient(h.server, link.token, 120_000, { stopped || sessionCancelled }, { null },
                     "${o.name} didn't connect. Its Wi-Fi may not have been able to join – try again.")
             } else {
-                cb.status("Connecting… (if Android asks, tap Connect)")
+                cb.status("Connecting to ${o.name}…")
+                var s: Socket? = connectDirect(link, port)
+                if (s == null) cb.status("Connecting… (if Android asks, tap Connect)")
                 // The network can drop or be replaced right after Android reports it (that is when binding a socket
                 // to it fails with "Operation not permitted"). Re-join up to 3 times before giving up.
-                var s: Socket? = null
                 for (attempt in 1..3) {
+                    if (s != null) break
                     join.join(link.ssid, link.psk)
                     cb.status("Connected in ${(System.currentTimeMillis() - t0) / 100 / 10.0} s. Contacting ${o.name}…")
                     try { s = connect(join, port, link.hostIps); break }
                     catch (e: NetworkLost) {
-                        cb.status("The Wi-Fi connection dropped – reconnecting…")
+                        cb.status("Connecting… the Wi-Fi dropped, trying again")
                         join.leave()
                         Thread.sleep(600)
                     }
@@ -725,6 +747,7 @@ class Receiver(
             sessionRunning = false
             join.leave()
             activeJoin = null
+            activeDirect?.leave(); activeDirect = null
             spec?.cool(); spec = null
             // after our own Cancel, give the sender a moment to read it over Bluetooth before listening again
             main.postDelayed({ resume() }, if (sessionCancelled) 1500L else 0L)
@@ -741,6 +764,33 @@ class Receiver(
         val end = System.currentTimeMillis() + 4000
         while (!stopped && !sessionCancelled && System.currentTimeMillis() < end) Thread.sleep(100)
         if (!stopped && !sessionCancelled) cb.status("Failed: $why")
+    }
+
+    /** The dialog-free way in. null = it didn't work on these phones; use the Wi-Fi join instead. */
+    private fun connectDirect(link: Link, port: Int): Socket? {
+        if (directFailures >= 2) return null        // keeps failing here: don't make people wait for it
+        val direct = DirectJoin(ctx)
+        activeDirect = direct
+        try {
+            if (direct.join(link.ssid, link.psk)) {
+                val end = System.currentTimeMillis() + 6000     // our address arrives a moment after joining
+                while (!stopped && !sessionCancelled && System.currentTimeMillis() < end) {
+                    val s = Socket()
+                    try {
+                        s.connect(InetSocketAddress(link.hostIps[0], port), 1200)
+                        directFailures = 0
+                        return s
+                    } catch (_: IOException) {
+                        try { s.close() } catch (_: Exception) {}
+                        Thread.sleep(100)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        direct.leave()
+        if (stopped || sessionCancelled) throw Cancel()
+        directFailures++
+        return null
     }
 
     private class NetworkLost : Exception()

@@ -219,12 +219,15 @@ final class SendJob {
                 }
             }
             // wait for the receiver's "got it"
-            let end = Date().addingTimeInterval(20)
+            let end = Date().addingTimeInterval(60)
             while ctl.value == nil && Date() < end {
                 try check()
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             if ctl.value == WS.tcpCancel { throw Stop.peerCancelled }
+            guard ctl.value == 1 else {
+                throw ShareError("Everything was sent, but the other device didn't confirm it saved the files. Check there before deleting anything.")
+            }
             return meter.summary(count: files.count)
         } catch {
             // a clean hang-up in the middle of the files is how the other side learns about a cancel
@@ -254,6 +257,7 @@ final class Receiver {
     private let accepted = Flag()
     private let joining = Flag()
     private let stoppedFlag = Flag()
+    private let keepStatus = Flag()          // "Received…" / "Failed…" is on screen
     private let tcpBox = Locked<TCP?>(nil)
 
     var onOffer: ((Offer) -> Void)?
@@ -267,6 +271,7 @@ final class Receiver {
         host.onProblem = { [weak self] msg in self?.onStatus?(msg, false, nil, true) }
         host.onAdvertising = { [weak self] in
             guard let self, !self.busy.value else { return }
+            if self.keepStatus.isSet { self.keepStatus.reset(); return }    // don't overwrite the last result
             self.onStatus?("Waiting for a sender…\nOn the other device, choose \"\(self.name)\".", false, nil, false)
         }
         host.onWrite = { [weak self] v in self?.handleWrite(v) }
@@ -312,6 +317,7 @@ final class Receiver {
     }
 
     func respond(to o: Offer, accept: Bool) {
+        guard busy.value else { return }     // the sender withdrew while the question was on screen
         host.value = Data([accept ? WS.accept : WS.decline])
         if !accept {
             busy.value = false
@@ -378,6 +384,7 @@ final class Receiver {
         senderCancelled.reset()
         if !stoppedFlag.isSet {
             cancelFlag.reset()
+            keepStatus.set()
             restartHost()
         }
         onStatus?(message, false, nil, failed)
@@ -404,7 +411,7 @@ final class Receiver {
 
     private func receiveFiles(_ tcp: TCP) async throws -> String {
         let count = Int(try await tcp.receive(exactly: 4).int32(at: 0))
-        guard count > 0, count < 10_000 else { throw ShareError("Bad data from the other device.") }
+        guard count > 0, count <= 10_000 else { throw ShareError("Bad data from the other device.") }
         var items: [(String, Int64)] = []
         // the header is interleaved: name, size, name, size, ...
         for _ in 0..<count {

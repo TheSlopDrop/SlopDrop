@@ -684,7 +684,8 @@ class BlePresence:
 
     def stop(self):
         self.stop_evt.set()
-        STATE["listener"] = STATE["presence"] = None
+        if STATE.get("presence") is self:
+            STATE["listener"] = STATE["presence"] = None
         if self.listener:
             self.listener.stop()
         if self.adv:
@@ -1014,6 +1015,7 @@ def _client_handshake(s, token, wait=None):
     s.settimeout(60)
 
 
+MAX_FILES = 9999      # every receiver (Linux, Android, Mac) accepts this many
 TCP_CANCEL = b"\x02"   # receiver -> sender over the Wi-Fi connection: "I cancelled" (the sender's data goes the other way)
 
 
@@ -1079,12 +1081,17 @@ def _send_stream(conn, files, total):
                 left -= n
                 sent += n
                 bar.update(sent)
+    answer = b""
     try:
-        conn.settimeout(15)
-        if conn.recv(1) == TCP_CANCEL:  # the receiver's "got it" (or its cancel)
-            raise PeerCancelled()
+        conn.settimeout(60)         # the receiver may still be writing the last buffers to a slow disk
+        answer = conn.recv(1)       # the receiver's "got it" (or its cancel)
     except OSError:
         pass
+    if answer == TCP_CANCEL:
+        raise PeerCancelled()
+    if answer != b"\x01":
+        raise ws.ShareError("Everything was sent, but the other device didn't confirm it saved the files. "
+                            "Check there before deleting anything.")
     return bar.finish()
 
 
@@ -1100,7 +1107,10 @@ def _recv_stream(sock, dest, pre=None):
     listing = []
     for _ in range(n):
         name = _read_str(sock)
-        listing.append({"name": name, "size": struct.unpack(">q", _recv_exact(sock, 8))[0]})
+        size = struct.unpack(">q", _recv_exact(sock, 8))[0]
+        if size < 0:
+            raise ws.ShareError("The sender sent a bad file list.")
+        listing.append({"name": name, "size": size})
     dest.mkdir(parents=True, exist_ok=True)
     total = sum(f["size"] for f in listing)
     ws.end_status()
@@ -1414,7 +1424,8 @@ def _receive_session(hit, recv_dir):
         else:                                   # still connecting: Bluetooth is the only way to reach a phone
             g_ = pre.get("bt")
             if g_ is not None and pre.get("bt_ok"):
-                threading.Thread(target=lambda: g_.write(bytes([CANCEL])), daemon=True).start()
+                pre["cancel_writer"] = threading.Thread(target=lambda: g_.write(bytes([CANCEL])), daemon=True)
+                pre["cancel_writer"].start()
 
     STATE["rx_cancel"] = user_cancel
 
@@ -1521,6 +1532,8 @@ def _receive_session(hit, recv_dir):
         _CAPS["t"] = 0.0
         if paused and presence:
             presence.resume()
+        if pre.get("cancel_writer"):
+            pre["cancel_writer"].join(5)
         if pre.get("bt"):
             pre["bt"].close()
 
@@ -1545,7 +1558,31 @@ def receive_session_x(hit, recv_dir):
         return "failed"
 
 
+def _uninterrupted(fn):
+    """Run fn to completion even if Cancel (a KeyboardInterrupt raised into this thread) arrives meanwhile."""
+    finished = threading.Event()
+
+    def run():
+        try:
+            fn()
+        finally:
+            finished.set()
+
+    threading.Thread(target=run).start()
+    while True:
+        try:
+            while not finished.is_set():
+                time.sleep(0.05)    # not Thread.join: interrupting it makes CPython think the thread has ended
+            return
+        except KeyboardInterrupt:
+            ws.dbg("cancel pressed while cleaning up - finishing the cleanup first")
+
+
 def do_send_x(peer, files, name, total):
+    if not files:
+        raise ws.ShareError("Those files aren't there any more.")
+    if len(files) > MAX_FILES:
+        raise ws.ShareError(f"That's {len(files)} files; at most {MAX_FILES} can go at once. Zip the folder first.")
     tmp = adv = None
     stop, done = threading.Event(), threading.Event()
     decided, accepted_evt = threading.Event(), threading.Event()
@@ -1646,6 +1683,8 @@ def do_send_x(peer, files, name, total):
                         time.sleep(0.1)
                     if stop.is_set():
                         raise Declined()
+                    if not accepted_evt.is_set():
+                        raise ws.ShareError(f"{who} didn't answer.")
             tmp = join_fast(caps, link["ssid"], link["psk"], link["join_ip"], link["dhcp"], freq, cancel=stop, timeout=60)
             ws.status(f"Sending  connected - contacting {peer['name']}...")
             with reach(tmp, link, stop, timeout=ws.ACCEPT_TIMEOUT) as sock:
@@ -1733,23 +1772,30 @@ def do_send_x(peer, files, name, total):
         raise ws.ShareError(f"Unexpected error ({e!r}). See Details.")
     finally:
         done.set()
-        gatt = holder.get("gatt")
-        adv = adv or holder.get("adv")
-        if gatt and not completed:
-            try:
-                gatt.write(bytes([CANCEL]))     # tell the phone right away
-            except Exception:
-                pass
-        if adv:
-            adv.stop()
-        if gatt:
-            gatt.close()
-        elif pre_bt is not None and pre_bt["ok"]:
-            pre_bt["g"].close()                 # connected early but never used
-        if tmp:
-            tmp.close()
-        _CAPS["t"] = 0.0                        # the WiFi state has changed: describe it afresh next time
-        ws.bt_forget(peer.get("mac"))
+
+        def cleanup():
+            gatt = holder.get("gatt")
+            advert = adv or holder.get("adv")
+            steps = []
+            if gatt and not completed:
+                steps.append(lambda: gatt.write(bytes([CANCEL])))     # tell the phone right away
+            if advert:
+                steps.append(advert.stop)
+            if gatt:
+                steps.append(gatt.close)
+            elif pre_bt is not None and pre_bt["ok"]:
+                steps.append(pre_bt["g"].close)                      # connected early but never used
+            if tmp:
+                steps.append(tmp.close)                              # this gives the normal Wi-Fi back
+            steps.append(lambda: ws.bt_forget(peer.get("mac")))
+            for step in steps:
+                try:
+                    step()
+                except Exception as e:                               # one failing step must not skip the rest
+                    ws.dbg(f"cleanup: {e!r}")
+            _CAPS["t"] = 0.0                    # the WiFi state has changed: describe it afresh next time
+
+        _uninterrupted(cleanup)
 
 
 _orig_doctor = ws.cmd_doctor

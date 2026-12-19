@@ -16,6 +16,7 @@ import java.net.ServerSocket
 import java.net.Inet4Address
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Mac
@@ -153,7 +154,86 @@ class P2pHost(private val ctx: Context) {
     }
 }
 
-/** RECEIVER side: joins the sender's network. Android shows one system "Connect?" prompt. */
+/**
+ * RECEIVER side, fast path: become a client of the sender's Wi-Fi Direct group using its name and password.
+ * Android shows no "Connect?" dialog for this, and the phone keeps its normal Wi-Fi.
+ * Call join() from a background thread; if it returns false, fall back to WifiJoin.
+ */
+@SuppressLint("MissingPermission")
+class DirectJoin(private val ctx: Context) {
+    private val mgr: WifiP2pManager? = ctx.getSystemService(WifiP2pManager::class.java)
+    @Volatile private var channel: WifiP2pManager.Channel? = null
+    @Volatile private var cancelled = false
+    @Volatile private var requested = false     // only then is there anything of ours to take down
+
+    private fun act(block: (WifiP2pManager.ActionListener) -> Unit): Int {
+        val latch = CountDownLatch(1)
+        val res = AtomicInteger(-2)
+        block(object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { res.set(-1); latch.countDown() }
+            override fun onFailure(reason: Int) { res.set(reason); latch.countDown() }
+        })
+        latch.await(5, TimeUnit.SECONDS)
+        return res.get()
+    }
+
+    private fun isClientOf(m: WifiP2pManager, ch: WifiP2pManager.Channel, ssid: String): Boolean {
+        val latch = CountDownLatch(1)
+        val yes = AtomicBoolean(false)
+        m.requestGroupInfo(ch) { g -> yes.set(g != null && !g.isGroupOwner && g.networkName == ssid); latch.countDown() }
+        latch.await(2, TimeUnit.SECONDS)
+        return yes.get()
+    }
+
+    fun join(ssid: String, psk: String): Boolean {
+        val m = mgr ?: return false
+        val ch = m.initialize(ctx, ctx.mainLooper, null) ?: return false
+        channel = ch
+        val cfg = WifiP2pConfig.Builder().setNetworkName(ssid).setPassphrase(psk).enablePersistentMode(false).build()
+        // two tries: the sender's group can still be coming up when the person accepts very quickly
+        for (attempt in 1..2) {
+            synchronized(Hotspot.LOCK) {        // not while a group of our own is still being removed
+                if (cancelled) return false
+                var r = act { m.connect(ch, cfg, it) }
+                if (r == WifiP2pManager.BUSY) {
+                    act { m.removeGroup(ch, it) }
+                    Thread.sleep(300)
+                    r = act { m.connect(ch, cfg, it) }
+                }
+                if (r != -1) return false
+                requested = true
+            }
+            val end = System.currentTimeMillis() + 4000
+            while (!cancelled && System.currentTimeMillis() < end) {
+                if (isClientOf(m, ch, ssid)) return true
+                Thread.sleep(100)
+            }
+            if (cancelled) return false
+            act { m.cancelConnect(ch, it) }
+            act { m.removeGroup(ch, it) }
+        }
+        return false
+    }
+
+    /** Safe to call from any thread, more than once. */
+    fun leave() {
+        cancelled = true
+        val m = mgr ?: return
+        val ch = channel ?: return
+        channel = null
+        Thread {
+            synchronized(Hotspot.LOCK) {
+                if (requested) {
+                    try { act { m.cancelConnect(ch, it) } } catch (_: Exception) {}
+                    try { act { m.removeGroup(ch, it) } } catch (_: Exception) {}
+                }
+                try { ch.close() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+}
+
+/** RECEIVER side, fallback: joins the sender's network. Android shows one system "Connect?" prompt. */
 class WifiJoin(ctx: Context) {
     private val cm = ctx.getSystemService(ConnectivityManager::class.java)
     private var callback: ConnectivityManager.NetworkCallback? = null

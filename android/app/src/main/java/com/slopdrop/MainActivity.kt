@@ -49,6 +49,7 @@ class MainActivity : Activity() {
     private var transferDone = false
 
     private var items = listOf<Item>()
+    private var sendTo: Wire.Msg? = null        // a device tapped before any file was chosen
     private var radio: BleRadio? = null
     private var sender: Sender? = null
     private var receiver: Receiver? = null
@@ -160,7 +161,7 @@ class MainActivity : Activity() {
             if (e.action == android.view.DragEvent.ACTION_DROP) {
                 requestDragAndDropPermissions(e)
                 val clip = e.clipData
-                addItems((0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.mapNotNull { loadItem(this, it) })
+                load((0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri })
             }
             true
         }
@@ -182,17 +183,24 @@ class MainActivity : Activity() {
         root.addView(tabs)
         setContentView(root)
         showTab(0)
-        if (!hasPerms()) withPermissions { ensureWarm() } else ensureWarm()
+        if (!hasPerms()) withPermissions { if (tab == 0) showTab(0) } else ensureWarm()
+        if (savedInstanceState == null) takeShared(intent)
     }
 
     override fun onResume() {
         super.onResume()
         keepWarm = false
-        if (tab == 0 && !inTransfer) ensureWarm()
+        if (tab == 0 && !inTransfer) { refreshScan(); ensureWarm() }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Bluetooth or Wi-Fi switched on from the quick settings: carry on without being asked
+        if (hasFocus && scanErr != null) { scanErr = null; refreshScan(); ensureWarm() }
     }
 
     override fun onStop() {
-        if (!keepWarm) coolHotspot()
+        if (!keepWarm) { coolHotspot(); stopScan() }   // no scanning in the background; a file picker doesn't count
         super.onStop()
     }
 
@@ -286,27 +294,34 @@ class MainActivity : Activity() {
     }
 
     private fun showTab(i: Int) {
+        val switched = i != tab
         tab = i
         refreshTabs()
+        if (switched) sendTo = null
         if (i != 0) { stopScan(); coolHotspot() }
+        // visible to others while the Receive screen is up; a transfer in progress is never cut off
+        if (i == 0 && switched && receiverOn && receiver?.isBusy != true) stopReceive()
         if (i == 0) sendScreen() else receiveScreen()
+        if (i == 1 && switched && !receiverOn) toggleReceive(true)
     }
 
     // ------------------------------------------------------------------ SEND tab
     private fun sendScreen() {
         val col = column()
-        heading(col, "Send", "Choose files, then tap a nearby device.")
+        heading(col, "Send", "Tap a device and pick files, or pick files first.")
         col.addView(nameChip())
         col.addView(bandChip())
         if (items.isEmpty()) {
+            val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lp(top = 14) }
+            buttons.addView(button("Choose files", true) { pickFiles() }
+                .apply { layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(5) } })
+            buttons.addView(button("Choose folder", false) { pickDir() }
+                .apply { layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(5) } })
             col.addView(card(
-                circleIcon("↑", 88, pal.accentSoft, pal.accent, 38f),
-                label("No files selected", 18f, pal.text, true, true).apply { setPadding(0, dp(16), 0, dp(4)) },
-                label("Photos, videos, documents – anything.", 14f, pal.sub, false, true),
-                button("Choose files", true) { pickFiles() }.apply { layoutParams = lp(h = dp(52), top = 22) },
-                button("Choose a folder", false) { pickDir() }.apply { layoutParams = lp(h = dp(48), top = 8) },
+                label("No files selected", 18f, pal.text, true, true),
+                label("Photos, videos, documents – anything.", 14f, pal.sub, false, true).apply { setPadding(0, dp(4), 0, 0) },
+                buttons,
             ))
-            nearbyBox = null
         } else {
             val total = items.sumOf { it.size }
             val rows = ArrayList<View>()
@@ -325,23 +340,26 @@ class MainActivity : Activity() {
             rows += button("Add folder", false) { pickDir() }.apply { layoutParams = lp(h = dp(48), top = 8) }
             rows += button("Clear all", false) { items = emptyList(); showTab(0) }.apply { layoutParams = lp(h = dp(48), top = 8) }
             col.addView(card(*rows.toTypedArray()))
-
-            col.addView(label("NEARBY DEVICES", 12f, pal.sub, true).apply {
-                letterSpacing = 0.08f; setPadding(dp(4), dp(10), 0, dp(10))
-            })
-            val box = column()
-            nearbyBox = box
-            col.addView(box)
         }
+        col.addView(label("NEARBY DEVICES", 12f, pal.sub, true).apply {
+            letterSpacing = 0.08f; setPadding(dp(4), dp(10), 0, dp(10))
+        })
+        val box = column()
+        nearbyBox = box
+        col.addView(box)
         screen(col)
-        if (items.isNotEmpty()) {
-            if (hasPerms()) {
-                val err = checkRadios()
-                if (err != null) { scanErr = err; scanning = false; renderNearby() }
-                else if (!scanning) startScan() else renderNearby()
-            } else renderNearby()
-        }
+        refreshScan()
         ensureWarm()
+    }
+
+    /** Look for devices whenever the Send screen is up, with or without files, so they're listed when you need them. */
+    private fun refreshScan() {
+        if (tab != 0 || inTransfer) return
+        val allowed = hasPerms()
+        val err = if (allowed) checkRadios() else null
+        if (err != null) { stopScan(); scanErr = err; renderNearby() }
+        else if (allowed && !scanning) startScan()
+        else renderNearby()
     }
 
     private fun scanHint(): String = scanErr
@@ -376,7 +394,7 @@ class MainActivity : Activity() {
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = lp(bottom = 10)
             isClickable = true
-            setOnClickListener { choose(m) }
+            setOnClickListener { tapDevice(m) }
         }
         val initial = m.name.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
         val av = circleIcon(initial, 44, pal.accent, Color.WHITE, 18f).apply {
@@ -394,7 +412,8 @@ class MainActivity : Activity() {
     private fun startScan() {
         radio?.stop()
         scanErr = null
-        peers.clear(); peersKey = ""
+        val now = System.currentTimeMillis()
+        peers.entries.removeAll { now - it.value.second > 8000 }; peersKey = ""
         val r = BleRadio(this)
         radio = r
         scanning = true
@@ -433,6 +452,7 @@ class MainActivity : Activity() {
     }
 
     private fun pickDir() {
+        sendTo = null
         keepWarm = true
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 4)
     }
@@ -459,7 +479,7 @@ class MainActivity : Activity() {
             val root = loadName(DocumentsContract.buildDocumentUriUsingTree(tree, id))
             walk(tree, id, root, out)
         } catch (_: Exception) { out.clear() }
-        runOnUiThread { addItems(out) }
+        runOnUiThread { sendTo = null; addItems(out) }
     }.start()
 
     private fun loadName(uri: Uri): String =
@@ -467,6 +487,9 @@ class MainActivity : Activity() {
             ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "folder"
 
     private fun addItems(found: List<Item>) {
+        if (isDestroyed) return
+        val target = sendTo
+        sendTo = null
         if (found.isEmpty()) { toast("Couldn't find any files to add."); return }
         val used = items.mapTo(HashSet()) { it.name }
         val list = ArrayList(items)
@@ -478,13 +501,14 @@ class MainActivity : Activity() {
             list.add(Item(it.uri, name, it.size))
         }
         items = list
-        stopScan()
-        ensureWarm()
+        if (inTransfer) return          // arrived late (a big folder, drag and drop): kept for the next transfer
+        if (target != null && tab == 0) { choose(peers[target.rid]?.first ?: target); return }
         showTab(0)
         if (!hasPerms()) withPermissions { showTab(0) }
     }
 
     private fun pickFiles() {
+        sendTo = null
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
@@ -516,19 +540,59 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) data?.data?.let { addFolder(it) }
             return
         }
-        if (requestCode != 1 || resultCode != RESULT_OK || data == null) return
+        if (requestCode != 1) return
+        if (resultCode != RESULT_OK || data == null) { sendTo = null; return }
         val uris = ArrayList<Uri>()
         data.clipData?.let { c -> for (i in 0 until c.itemCount) uris.add(c.getItemAt(i).uri) }
         if (uris.isEmpty()) data.data?.let { uris.add(it) }
-        addItems(uris.mapNotNull { loadItem(this, it) })
+        load(uris)
+    }
+
+    private fun load(uris: List<Uri>) = Thread {
+        val found = uris.mapNotNull { loadItem(this, it) }
+        runOnUiThread { addItems(found) }
+    }.start()
+
+    /** "Share → slopDrop" from another app: the files are chosen already, only the device is left to tap. */
+    @Suppress("DEPRECATION")
+    private fun takeShared(intent: Intent?) {
+        val uris: List<Uri> = when (intent?.action) {
+            Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+            Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+            else -> return
+        }.filter { it.scheme == "content" }    // never file:, which another app could aim at our own private files
+        if (uris.isEmpty()) { toast("slopDrop can send files and photos, but not plain text."); return }
+        sendTo = null
+        items = emptyList()
+        if (inTransfer) { if (transferDone) finishTransfer() } else if (tab != 0) showTab(0)
+        load(uris)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takeShared(intent)
+    }
+
+    private fun tapDevice(peer: Wire.Msg) {
+        if (items.isNotEmpty()) { choose(peer); return }
+        pickFiles()
+        sendTo = peer               // send as soon as the picker comes back
     }
 
     private fun choose(peer: Wire.Msg) {
+        if (receiver?.isBusy == true) { toast("Files are still arriving. Wait for them, or cancel on the Receive screen."); return }
+        if (items.size > 9999) { toast("That's ${items.size} files; at most 9999 can go at once. Zip the folder first."); return }
+        checkRadios()?.let { toast(it); showTab(0); return }
+        val warm = hotspot?.takeIf { it.state != 3 }
+        if (warm == null) coolHotspot()         // one that failed to start still holds its port
+        val hot = warm ?: try {
+            Hotspot(this, prefs.band).also { it.warm() }
+        } catch (e: ShareError) { toast(e.message ?: "Couldn't prepare the Wi-Fi network."); return }
+        hotspot = null
         stopScan()
         if (receiverOn) stopReceive()
         transferScreen("Sending to ${peer.name}")
-        val hot = hotspot?.takeIf { it.state != 3 } ?: Hotspot(this, prefs.band).also { it.warm() }
-        hotspot = null
         val s = Sender(this, items, prefs.name, peer, sendCb, hot)
         sender = s
         s.start()
@@ -756,7 +820,7 @@ class MainActivity : Activity() {
     }
 
     private fun onNameChanged() {
-        if (receiverOn) { stopReceive(); startReceive() }
+        if (receiverOn && receiver?.isBusy != true) { stopReceive(); startReceive() }
         showTab(tab)
     }
 
@@ -820,7 +884,7 @@ class MainActivity : Activity() {
         }
         c.addView(circleIcon("↓", 60, pal.accentSoft, pal.accent, 26f))
         c.addView(label("Incoming files", 20f, pal.text, true, true).apply { setPadding(0, dp(16), 0, dp(6)) })
-        c.addView(label("$name wants to send you files.\n\nAndroid will then ask you to join a temporary network – tap Connect.",
+        c.addView(label("$name wants to send you files.\n\nIf Android then asks to join a temporary network, tap Connect.",
             14f, pal.sub, false, true))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lp(top = 22) }
         val decline = button("Decline", false) { d.dismiss(); reply(false) }

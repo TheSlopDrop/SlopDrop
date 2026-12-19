@@ -34,7 +34,7 @@ object GattIds {
 
 class Offer(val plat: Int, val five: Boolean, val seed: String, val name: String) {
     fun toBytes(): ByteArray {
-        val n = name.toByteArray(Charsets.UTF_8).let { it.copyOf(minOf(it.size, 10)) }
+        val n = Wire.fit(name, 10)
         return byteArrayOf(1, (plat or (if (five) 0x10 else 0)).toByte()) + Wire.unhex(seed) + n
     }
 

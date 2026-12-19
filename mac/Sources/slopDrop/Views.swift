@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 private let accent = Color(red: 0.04, green: 0.52, blue: 1.0)
 private let fill = Color.secondary.opacity(0.13)
 
+@MainActor
 struct ContentView: View {
     @StateObject private var engine = Engine()
 
@@ -27,6 +28,7 @@ struct ContentView: View {
     }
 }
 
+@MainActor
 private struct Header: View {
     @ObservedObject var engine: Engine
     @State private var editing = false
@@ -72,7 +74,7 @@ private struct Header: View {
         let n = draft.trimmingCharacters(in: .whitespaces)
         if !n.isEmpty { engine.name = String(n.prefix(24)) }
         editing = false
-        if engine.recvOn { engine.stopReceiving(); engine.startReceiving() }   // the name is broadcast
+        if engine.recvOn && !engine.recvBusy { engine.stopReceiving(); engine.startReceiving() }   // the name is broadcast
     }
 
     private func tab(_ title: String, _ icon: String, _ i: Int) -> some View {
@@ -86,10 +88,11 @@ private struct Header: View {
     }
 }
 
+@MainActor
 private struct SendView: View {
     @ObservedObject var engine: Engine
     @State private var picking = false
-    @State private var needFiles = false
+    @State private var sendTo: Peer?          // a device clicked before any file was chosen
     @State private var dropping = false
 
     var body: some View {
@@ -102,8 +105,8 @@ private struct SendView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("1  Choose files or folders (or drop them here)").font(.headline)
-                    Button { picking = true } label: {
+                    Text("Files or folders (or drop them here)").font(.headline)
+                    Button { sendTo = nil; picking = true } label: {
                         Label(engine.files.isEmpty ? "Choose files or folders" : "Add more", systemImage: "plus.circle.fill")
                             .frame(maxWidth: .infinity).padding(.vertical, 14)
                             .background(dropping ? accent.opacity(0.25) : fill, in: RoundedRectangle(cornerRadius: 14))
@@ -134,7 +137,7 @@ private struct SendView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("2  Click a nearby device").font(.headline)
+                    Text("Click a nearby device to send").font(.headline)
                     if engine.peers.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView().controlSize(.small)
@@ -143,7 +146,7 @@ private struct SendView: View {
                     }
                     ForEach(engine.peers) { p in
                         Button {
-                            if engine.files.isEmpty { needFiles = true } else { engine.send(to: p) }
+                            if engine.files.isEmpty { sendTo = p; picking = true } else { engine.send(to: p) }
                         } label: {
                             HStack(spacing: 12) {
                                 Text(String(p.name.first(where: { $0.isLetter || $0.isNumber })?.uppercased() ?? "?"))
@@ -181,7 +184,12 @@ private struct SendView: View {
             .padding(20)
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { engine.add(urls: urls) }
+            let target = sendTo
+            sendTo = nil
+            if case .success(let urls) = result {
+                engine.add(urls: urls)
+                if let t = target { engine.send(to: engine.peers.first { $0.id == t.id } ?? t) }
+            }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
             for p in providers {
@@ -191,10 +199,10 @@ private struct SendView: View {
             }
             return true
         }
-        .alert("Choose files first", isPresented: $needFiles) { Button("OK", role: .cancel) {} }
     }
 }
 
+@MainActor
 private struct ReceiveView: View {
     @ObservedObject var engine: Engine
 

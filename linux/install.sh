@@ -50,7 +50,7 @@ cat > "$BIN/slopdrop" <<EOS
 PYTHONPATH="$APP" exec python3 -m slopdrop "\$@"
 EOS
 chmod +x "$BIN/slopdrop"
-sed "s|^Exec=.*|Exec=$BIN/slopdrop|" "$HERE/packaging/slopdrop.desktop" > "$DESK/slopdrop.desktop"
+sed "s|^Exec=.*|Exec=$BIN/slopdrop %F|" "$HERE/packaging/slopdrop.desktop" > "$DESK/slopdrop.desktop"
 remove_old_name        # the old "WiFi Share" entry, command and files are replaced by this one
 command -v update-desktop-database >/dev/null && update-desktop-database "$DESK" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true

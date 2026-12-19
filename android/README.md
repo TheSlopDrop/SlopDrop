@@ -13,7 +13,8 @@ Open this folder in Android Studio and build. `applicationId` is `com.slopdrop`.
   are done; the two can still exchange files with each other.
 
 ## Using it
-* Receive tab: turn receiving on, keep the screen on. Send tab: choose files, tap the other device.
+* Receive tab: receiving starts when you open it; keep the screen on. Send tab: tap the other device and pick files.
+  "Share > slopDrop" from other apps works too.
 * Swipe left/right to switch between Send and Receive. Cancel works on both sides and the other side is told.
 * Wi-Fi band: Auto (tries 5 GHz first), 5 GHz or 2.4 GHz.
 * Received files go to Downloads/slopDrop (or a folder you pick).

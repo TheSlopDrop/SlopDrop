@@ -33,8 +33,10 @@ afterwards (by switching Wi-Fi off and on, which makes macOS rejoin your usual n
 * No devices found: allow Bluetooth for slopDrop; the other device must be on Receive.
 
 ## Honest status
-Written without access to a Mac: it has not been compiled or run yet. Expect a few small compile fixes. The protocol parts are
-checked against the Android and PC code. The wire protocol is unchanged by the rebrand, so older WiFi Share builds still work.
+Written without access to a Mac, so it has never run on one. The code was type-checked with a real Swift 6 compiler against
+stand-ins for Apple's frameworks, which found and fixed two compile errors (an implicit `self` in a closure in `Engine.swift`, and
+view helper methods in `Views.swift` that needed `@MainActor`). The link and offer bytes the Mac code produces were run and are
+identical to the Linux app's; the file-saving logic was run too. A build on a real Mac (`./build-app.sh`) is still the final test. The wire protocol is unchanged by the rebrand, so older WiFi Share builds still work.
 
 ## Changelog
 * 14.2 the look, wording and behaviour are exactly as in WiFi Share 13.1. Only the name and the icon differ.

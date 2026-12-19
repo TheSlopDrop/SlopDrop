@@ -12,7 +12,10 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import java.io.ByteArrayOutputStream
 
 /**
@@ -39,7 +42,7 @@ object Wire {
     fun unhex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     /** UTF-8 bytes of [name], cut on a character boundary to at most [limit] bytes. */
-    private fun fit(name: String, limit: Int): ByteArray {
+    fun fit(name: String, limit: Int): ByteArray {
         val sb = StringBuilder()
         var n = 0
         var i = 0
@@ -142,7 +145,29 @@ class BleRadio(ctx: Context) {
             override fun onScanFailed(errorCode: Int) = onFail("Bluetooth scan failed (code $errorCode).")
         }
         scCb = cb
-        try { sc.startScan(listOf(filter, iosFilter), settings, cb) } catch (e: Exception) { onFail("Bluetooth scan failed: ${e.message}") }
+        startWithinLimit(cb) {
+            try { sc.startScan(listOf(filter, iosFilter), settings, cb) }
+            catch (e: Exception) { onFail("Bluetooth scan failed: ${e.message}") }
+        }
+    }
+
+    /** Android silently drops the results of an app that starts more than 5 scans in 30 s (flipping between the tabs
+     *  is enough). Past that, wait for a free slot instead of starting a scan that would never report anything. */
+    private fun startWithinLimit(cb: ScanCallback, start: () -> Unit) {
+        if (scCb !== cb) return                 // stopped again while waiting
+        val now = SystemClock.elapsedRealtime()
+        while (starts.isNotEmpty() && now - starts.first() > 30_000) starts.removeFirst()
+        if (starts.size >= 5) {
+            main.postDelayed({ startWithinLimit(cb, start) }, starts.first() + 30_100 - now)
+            return
+        }
+        starts.addLast(now)
+        start()
+    }
+
+    private companion object {                  // the limit counts per app, so shared by all radios (main thread only)
+        val starts = ArrayDeque<Long>()
+        val main = Handler(Looper.getMainLooper())
     }
 
     fun stopAdvertising() {

@@ -288,7 +288,7 @@ def arrow(direction, color):
 # the app
 # ==========================================================================
 class ModernApp:
-    def __init__(self):
+    def __init__(self, paths=()):
         try:
             self.root = tk.Tk()
         except tk.TclError as e:
@@ -307,7 +307,13 @@ class ModernApp:
         self.dnd = self.enable_drop()
         self.wayland, self.drop_proc = bool(os.environ.get("WAYLAND_DISPLAY")), None
         self.root.after(600, self.check_system)
-        self.worker = self.rx = None
+        self.worker = None
+        # receiver start/stop run one after another on a single thread, so quick toggling can't cross them over
+        self.rx_ops, self.rx_gen, self.rx_live = queue.Queue(), 0, None
+        threading.Thread(target=self._rx_worker, daemon=True).start()
+        self.picking = False
+        self.send_after_pick = None     # a device tapped before any file was chosen
+        self.path_info = {}             # path -> (file count, bytes), so re-drawing doesn't walk folders again
         self.recv_dir = ws.default_recv_dir()
         self.last_folder = None
         self.tab = 0
@@ -345,13 +351,15 @@ class ModernApp:
 
         ws.HOOKS.update(status=lambda t: self.post(self._status, t),
                         progress=lambda *a: self.post(self._progress, *a),
-                        confirm=lambda q, d=True, t=60: self.call(self._ask, q),
+                        confirm=lambda q, d=True, t=60: self.call(self._ask, q, ws.ACCEPT_TIMEOUT),
                         message=lambda t: self.post(self._message, t),
                         received=lambda folder, listing: self.post(self._received, folder, listing))
         ws.HOOKS["dismiss"] = lambda: self.post(self._dismiss_ask)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(100, self._pump)
         self.show_tab(0)
+        if paths:                       # "Open with slopDrop" / slopdrop photo.jpg
+            self.set_files(list(paths))
 
     # ---------------------------------------------------------------- plumbing
     def post(self, fn, *args):
@@ -364,6 +372,9 @@ class ModernApp:
         return box[0] if box else None
 
     def _pump(self):
+        # schedule the next round FIRST: the Accept dialog runs a nested event loop inside this one, and messages
+        # such as "the sender cancelled, close the dialog" must still get through while it is open
+        self.root.after(100, self._pump)
         try:
             while True:
                 fn, args, reply = self.q.get_nowait()
@@ -377,7 +388,6 @@ class ModernApp:
                     reply[0].set()
         except queue.Empty:
             pass
-        self.root.after(100, self._pump)
 
     def _interrupt(self, thread):
         if thread and thread.is_alive():
@@ -402,12 +412,17 @@ class ModernApp:
     def show_tab(self, i):
         if self.in_transfer:
             return
+        switched = i != self.tab
         self.tab = i
         self.seg.select(i)
         if i != 0:
             self.stop_scan()
+        elif switched and self.rx_on and not self.recv_busy:
+            self.stop_recv()
         self.clear_stage()
         (self.tab_send if i == 0 else self.tab_recv)()
+        if i == 1 and switched and not self.rx_on:
+            self.start_recv()           # one click less: opening Receive makes this computer visible
 
     def header(self, wrap, title, sub):
         self.lbl(wrap, title, 26, True).pack(anchor="w", pady=(4, 0))
@@ -418,22 +433,29 @@ class ModernApp:
         p = self.p
         wrap = tk.Frame(self.stage, bg=p["bg"])
         wrap.pack(fill="both", expand=True, padx=24)
-        self.header(wrap, "Send", "Choose files, then tap a nearby device.")
+        self.header(wrap, "Send", "Tap a device and pick files, or pick files first.")
         self.chips(wrap).pack(anchor="w", pady=(0, 14))
         card = Card(wrap, self)
         card.pack(fill="x")
         inn = card.inner
         if not self.files:
-            ic = icon_circle(inn, self, 84, p["soft"], p["card"], arrow("up", p["accent"]))
-            ic.pack(pady=(4, 12))
-            self.lbl(inn, "No files selected", 15, True, justify="center").pack(fill="x")
-            self.lbl(inn, "Drag files or folders here, or use the buttons." if self.dnd and not self.wayland else "Documents, photos, videos \u2013 anything.", 10, color=p["sub"], justify="center").pack(fill="x", pady=(2, 16))
-            Btn(inn, self, "Choose files", self.choose_files, "primary", bg=p["card"]).pack(fill="x")
-            Btn(inn, self, "Choose a folder", self.choose_folder, "soft", bg=p["card"]).pack(fill="x", pady=(8, 0))
+            self.lbl(inn, "No files selected", 14, True, justify="center").pack(fill="x")
+            hint = "Or drag files here." if self.dnd and not self.wayland else "Documents, photos, videos \u2013 anything."
+            self.lbl(inn, hint, 10, color=p["sub"], justify="center").pack(fill="x", pady=(2, 10))
+            row = tk.Frame(inn, bg=p["card"])
+            row.pack(fill="x")
+            for col, (text, cmd, kind) in enumerate((("Choose files", self.choose_files, "primary"),
+                                                     ("Choose a folder", self.choose_folder, "soft"))):
+                row.columnconfigure(col, weight=1, uniform="half")
+                btn = Btn(row, self, text, cmd, kind, height=42, bg=p["card"])
+                btn.config(width=1)
+                btn.grid(row=0, column=col, sticky="ew", padx=3)
             if self.wayland:
-                Btn(inn, self, "Drag and drop window", self.open_drop_window, "soft", bg=p["card"]).pack(fill="x", pady=(8, 0))
+                Btn(inn, self, "Drag and drop window", self.open_drop_window, "soft", height=40,
+                    bg=p["card"]).pack(fill="x", pady=(8, 0), padx=3)
+            self.nearby_section(wrap)
             return
-        total = sum(f.stat().st_size for f in self.files.values())
+        total = sum(self.info(path)[1] for path in self.paths)
         n = len(self.files)
         self.lbl(inn, f"{n} file{'s' if n != 1 else ''}", 16, True).pack(fill="x")
         self.lbl(inn, ws.human(total), 10, color=p["sub"]).pack(fill="x", pady=(0, 6))
@@ -441,17 +463,17 @@ class ModernApp:
             Btn(inn, self, "Drag and drop window", self.open_drop_window, "soft", bg=p["card"]).pack(fill="x", pady=(0, 8))
         holder = tk.Frame(inn, bg=p["card"])
         holder.pack(fill="x")
-        box = tk.Listbox(holder, height=min(6, len(self.paths)), selectmode="extended", activestyle="none", font=("TkDefaultFont", 11),
+        box = tk.Listbox(holder, height=min(4, len(self.paths)), selectmode="extended", activestyle="none", font=("TkDefaultFont", 11),
                          bg=p["card"], fg=p["sub"], relief="flat", highlightthickness=0)
         bar = tk.Scrollbar(holder, command=box.yview)
         box.config(yscrollcommand=bar.set)
         for path in self.paths:
-            found = ws.collect_files([path])
-            size = ws.human(sum(f.stat().st_size for f in found.values()))
-            extra = f"{len(found)} file{'s' if len(found) != 1 else ''}, " if path.is_dir() else ""
+            count, size = self.info(path)
+            size = ws.human(size)
+            extra = f"{count} file{'s' if count != 1 else ''}, " if path.is_dir() else ""
             box.insert("end", f"{short(path.name, 30)}{'/' if path.is_dir() else ''}   ({extra}{size})")
         box.pack(side="left", fill="x", expand=True)
-        if len(self.paths) > 6:
+        if len(self.paths) > 4:
             bar.pack(side="right", fill="y")
         box.bind("<Delete>", lambda e: self.remove_selected(box))
         for actions in ((("Add files", self.choose_files, "soft"), ("Add folder", self.choose_folder, "soft")),
@@ -463,13 +485,40 @@ class ModernApp:
                 btn = Btn(row, self, text, cmd, kind, height=40, bg=p["card"])
                 btn.config(width=1)  # let the grid share the width equally
                 btn.grid(row=0, column=col, sticky="ew", padx=3)
-        self.lbl(wrap, "NEARBY DEVICES", 9, True, color=p["sub"]).pack(anchor="w", pady=(22, 8), padx=4)
+        self.nearby_section(wrap)
+
+    def nearby_section(self, wrap):
+        p = self.p
+        self.lbl(wrap, "NEARBY DEVICES", 9, True, color=p["sub"]).pack(anchor="w", pady=(16, 6), padx=4)
         self.nearby = tk.Frame(wrap, bg=p["bg"])
         self.nearby.pack(fill="x")
         self.peers_key = None
         self.render_nearby()
         if not self.scanning:
             self.start_scan()
+
+    def info(self, path):
+        """(number of files, total bytes) of one chosen file or folder."""
+        if path not in self.path_info:
+            count = size = 0
+            for f in ws.collect_files([path]).values():
+                try:
+                    size += f.stat().st_size
+                    count += 1
+                except OSError:
+                    pass                    # deleted while we were looking
+            self.path_info[path] = (count, size)
+        return self.path_info[path]
+
+    def tap_device(self, peer):
+        if self.files:
+            self.send_to(peer)
+        else:
+            self.choose_files()
+            if self.picking:                # the picker is open in the background: send when it returns
+                self.send_after_pick = peer
+            elif self.files:                # Tk's own picker has already returned
+                self.send_to(peer)
 
     def enable_drop(self):
         """Drag and drop needs the optional tkinterdnd2 package."""
@@ -536,13 +585,17 @@ class ModernApp:
         threading.Thread(target=work, daemon=True).start()
 
     def choose_files(self):
+        self.send_after_pick = None
         self.pick(folder=False)
 
     def choose_folder(self):
+        self.send_after_pick = None
         self.pick(folder=True)
 
     def pick(self, folder):
         """Use the desktop's own file picker (GNOME or KDE); Tk's built-in one is the last resort."""
+        if self.picking:
+            return
         title = "Choose folders to send" if folder else "Choose files to send"
         zenity, kdialog = shutil.which("zenity"), shutil.which("kdialog")
         kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "")
@@ -559,19 +612,25 @@ class ModernApp:
                 chosen = filedialog.askopenfilenames(title=title)
             self.picked([x for x in chosen if x])
             return
-        if getattr(self, "picking", False):
-            return
         self.picking = True
 
         def work():
-            out = subprocess.run(cmd, capture_output=True, text=True).stdout
-            self.root.after(0, lambda: self.picked(out.splitlines()))
+            out = ""
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True).stdout
+            except OSError as e:
+                ws.dbg(f"file picker: {e}")
+            finally:
+                self.post(self.picked, out.splitlines())    # always, or the picker would stay "open" for ever
         threading.Thread(target=work, daemon=True).start()
 
     def picked(self, chosen):
         self.picking = False
+        peer, self.send_after_pick = self.send_after_pick, None
         if chosen:
             self.set_files([Path(x) for x in chosen])
+            if peer and self.files and self.tab == 0 and not self.in_transfer:
+                self.send_to(peer)
 
     def set_files(self, paths):
         paths = list(dict.fromkeys(self.paths + paths))
@@ -580,12 +639,12 @@ class ModernApp:
             self.lbl_toast("There are no files to send there.")
             return
         self.paths, self.files = paths, files
-        self.show_tab(0)
+        self.path_info = {}
+        if not self.in_transfer:        # dropped during a transfer: kept for the next one
+            self.show_tab(0)
 
     def clear_files(self):
-        self.paths, self.files = [], {}
-        self.stop_scan()
-        self.peers.clear()
+        self.paths, self.files, self.path_info = [], {}, {}
         self.show_tab(0)
 
     def lbl_toast(self, text):
@@ -662,11 +721,11 @@ class ModernApp:
                 name = re.sub(r" \(phone\)$", "", peer["name"])
                 kind = {2: "Computer", 4: "Mac"}.get(peer.get("plat"), "Phone")
                 initial = next((c.upper() for c in name if c.isalnum()), "?")
-                Row(fr, self, name, kind, initial, lambda pr=peer: self.send_to(pr)).pack(fill="x", pady=5)
+                Row(fr, self, name, kind, initial, lambda pr=peer: self.tap_device(pr)).pack(fill="x", pady=4)
             if self.scanning:
                 self.lbl(fr, "Searching\u2026", 9, color=p["sub"], justify="center").pack(fill="x", pady=4)
         else:
-            Radar(fr, self, 190, active=self.scanning).pack(pady=(2, 0))
+            Radar(fr, self, 150, active=self.scanning).pack(pady=(2, 0))
             msg = self.scan_err or ("Looking for devices\u2026\nOn the other device open slopDrop and go to Receive."
                                     if self.scanning else "No devices found.")
             self.lbl(fr, msg, 10, color=p["sub"], justify="center", wrap=360).pack(fill="x", pady=(4, 10))
@@ -675,8 +734,11 @@ class ModernApp:
 
     # ---------------------------------------------------------------- sending
     def send_to(self, peer):
+        if self.recv_busy:
+            self.lbl_toast("Files are still arriving. Wait for them to finish, or cancel on the Receive tab.")
+            return
         self.stop_scan()
-        if self.rx:
+        if self.rx_on:
             self.stop_recv()
         self.mode, self.tx_msg, self.in_transfer = "send", None, True
         self.seg_row.pack_forget()
@@ -701,6 +763,8 @@ class ModernApp:
         def work():
             try:
                 files = ws.collect_files(paths)
+                if not files:
+                    raise ws.ShareError("Those files aren't there any more.")
                 total = sum(f.stat().st_size for f in files.values())
                 ws.do_send(peer, files, self.name, total)
             except ws.ShareError as e:
@@ -722,10 +786,8 @@ class ModernApp:
         self.tx["status"].configure(text="Cancelling\u2026")
         self._interrupt(self.worker)
 
-    def _send_finished(self):
-        self.worker = None
-        text, error = self.tx_msg or ("Cancelled.", False)
-        ring, status, detail, btn = (self.tx[k] for k in ("ring", "status", "detail", "btn"))
+    def _show_result(self, text):
+        ring, status, detail = (self.tx[k] for k in ("ring", "status", "detail"))
         ok = text.startswith("Done")
         cancelled = text.startswith("Cancelled")
         if ok:
@@ -734,6 +796,11 @@ class ModernApp:
             ring.set(state=2)
         status.configure(text=text, fg=self.p["green"] if ok else self.p["text"] if cancelled else self.p["red"])
         detail.configure(text="")
+
+    def _send_finished(self):
+        self.worker = None
+        self._show_result((self.tx_msg or ("Cancelled.", False))[0])
+        btn = self.tx["btn"]
         btn.enabled = True
         btn.kind = "primary"
         btn.cmd = self.finish_transfer
@@ -815,16 +882,8 @@ class ModernApp:
             self.restart_recv()
 
     def restart_recv(self):
-        rx, self.rx = self.rx, None
-        self.recv_busy, self.recv_status = False, "Restarting\u2026"
-        self.apply_recv()
-
-        def work():
-            if rx:
-                rx.stop()
-            self.post(self.start_recv)
-
-        threading.Thread(target=work, daemon=True).start()
+        if not self.recv_busy:          # never cut a transfer off; the new name / band applies next time
+            self.start_recv()
 
     # ---------------------------------------------------------------- RECEIVE tab
     def tab_recv(self):
@@ -917,42 +976,62 @@ class ModernApp:
         else:
             self.stop_recv()
 
+    def _rx_worker(self):
+        while True:
+            op = self.rx_ops.get()
+            try:
+                op()
+            except Exception as e:
+                ws.dbg(f"receiver: {e!r}")
+
+    def _rx_off(self):
+        """(receiver thread) switch the running receiver off, if there is one."""
+        rx, self.rx_live = self.rx_live, None
+        if rx:
+            rx.stop()
+
     def start_recv(self):
         self.stop_scan()
+        self.rx_gen += 1
+        gen = self.rx_gen
         self.rx_on, self.recv_busy, self.recv_err = True, False, False
         self.recv_status = "Starting Bluetooth\u2026"
         self.mode = "recv"
         self.apply_recv()
 
         def work():
-            rx = ws.Receiver(self.name, lambda: self.recv_dir)
+            self._rx_off()
+            if gen != self.rx_gen:
+                return                  # switched off again before we got here
             try:
+                rx = ws.Receiver(self.name, lambda: self.recv_dir)
                 rx.start()
             except ws.ShareError as e:
-                self.post(self._recv_failed, str(e))
+                self.post(self._recv_failed, gen, str(e))
                 return
             except Exception as e:
-                self.post(self._recv_failed, f"Couldn't start: {e}")
+                self.post(self._recv_failed, gen, f"Couldn't start: {e}")
                 return
-            self.rx = rx
-            self.post(self._recv_ready)
+            self.rx_live = rx
+            self.post(self._recv_ready, gen)
 
-        threading.Thread(target=work, daemon=True).start()
+        self.rx_ops.put(work)
 
-    def _recv_ready(self):
-        self.recv_status = "Waiting for a sender\u2026"
-        self.apply_recv()
+    def _recv_ready(self, gen):
+        if gen == self.rx_gen:
+            self.recv_status = "Waiting for a sender\u2026"
+            self.apply_recv()
 
-    def _recv_failed(self, why):
-        self.rx_on, self.recv_busy, self.recv_err, self.recv_status = False, False, True, why
-        self.apply_recv()
+    def _recv_failed(self, gen, why):
+        if gen == self.rx_gen:
+            self.rx_on, self.recv_busy, self.recv_err, self.recv_status = False, False, True, why
+            self.apply_recv()
 
     def stop_recv(self):
-        rx, self.rx = self.rx, None
+        self.rx_gen += 1
         self.rx_on, self.recv_busy, self.recv_err, self.recv_status = False, False, False, ""
         self.apply_recv()
-        if rx:
-            threading.Thread(target=rx.stop, daemon=True).start()
+        self.rx_ops.put(self._rx_off)
 
     def change_folder(self, folder_label):
         d = filedialog.askdirectory(title="Save received files in\u2026", initialdir=str(self.recv_dir))
@@ -996,6 +1075,11 @@ class ModernApp:
         text = text.strip()
         if self.mode == "send":
             self.tx_msg = (text, bool(error))
+            if text.startswith("Done") and self.tx.get("btn"):
+                self._show_result(text)
+                btn = self.tx["btn"]
+                btn.enabled = False             # nothing left to cancel; the Wi-Fi is being put back
+                btn.set_text("Finishing\u2026")
         elif text.startswith("Done"):
             self.last_done = text.splitlines()[0][len("Done. "):]
         else:
@@ -1019,7 +1103,7 @@ class ModernApp:
             self.ask_top = None
             top.destroy()
 
-    def _ask(self, question):
+    def _ask(self, question, timeout=None):
         p, q = self.p, question.strip()
         incoming = "wants to send you" in q
         title = "Incoming files" if incoming else "Continue?"
@@ -1036,6 +1120,8 @@ class ModernApp:
         self.ask_top = top
 
         def finish(v):
+            if not top.winfo_exists():
+                return
             result[0] = v
             self.ask_top = None
             top.destroy()
@@ -1055,7 +1141,12 @@ class ModernApp:
         x = self.root.winfo_rootx() + (self.root.winfo_width() - top.winfo_reqwidth()) // 2
         y = self.root.winfo_rooty() + (self.root.winfo_height() - top.winfo_reqheight()) // 3
         top.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        top.grab_set()
+        try:
+            top.grab_set()
+        except tk.TclError:
+            pass                            # not mapped yet: the dialog still works without being modal
+        if timeout:
+            top.after(int(timeout * 1000), lambda: finish(False))
         top.wait_window()
         return result[0]
 
@@ -1087,10 +1178,16 @@ class ModernApp:
                 return
             self._interrupt(self.worker)
             self.worker.join(10)
+        elif self.recv_busy:
+            if not self._ask("Files are still arriving. Cancel and quit? Continue?"):
+                return
+            ws.cancel_receive()                 # the sender is told, rather than left waiting
+            time.sleep(1.5)                     # ...give that message time to go out
         self.stop_scan()
-        if self.rx:
-            rx, self.rx = self.rx, None
-            rx.stop()
+        stopped = threading.Event()
+        self.stop_recv()
+        self.rx_ops.put(stopped.set)
+        stopped.wait(15)                    # put the Bluetooth settings back before leaving
         ws.HOOKS.clear()
         self.root.destroy()
 
@@ -1098,5 +1195,5 @@ class ModernApp:
         self.root.mainloop()
 
 
-def run():
-    ModernApp().run()
+def run(paths=()):
+    ModernApp(paths).run()

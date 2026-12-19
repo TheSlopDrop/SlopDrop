@@ -3,8 +3,8 @@
 Turn on Wi-Fi and Bluetooth on both devices and keep them close together.
 
 ## Receive
-1. Open slopDrop and go to **Receive**.
-2. Turn receiving on and keep the screen awake.
+1. Open slopDrop and go to **Receive**. Receiving starts by itself and stops when you go back to **Send**.
+2. Keep the screen awake.
 3. When a request arrives, check the sender and accept it.
 
 Files are saved in `Downloads/slopDrop`. On Android you can pick another folder.
@@ -14,9 +14,14 @@ Files are saved in `Downloads/slopDrop`. On Android you can pick another folder.
 -->
 
 ## Send
-1. Go to **Send** (on Mac, use the main window).
-2. Add files or a folder.
-3. Tap the receiving device when it appears, and accept on that device.
+Fastest way: open slopDrop, tap the receiving device, pick the files. Sending starts as soon as you have picked them;
+accept on the other device.
+
+You can also choose the files first:
+
+* **Android:** in Gallery, Files or another app, use **Share > slopDrop**, then tap the device.
+* **Linux:** use **Open with > slopDrop**, or run `slopdrop FILE...`, then click the device.
+* **Any:** add files or a folder on the **Send** screen, then tap the device.
 
 <!-- SCREENSHOT 3: docs/images/send.png
 ![Send screen with files selected](images/send.png)
@@ -43,6 +48,7 @@ Update all devices, as older versions receive folder contents without the folder
 
 ## Linux terminal commands
 
+    slopdrop FILE...        # opens the window with these files chosen
     slopdrop send FILE...
     slopdrop receive
     slopdrop doctor      # shows what's missing

@@ -68,7 +68,14 @@ final class Engine: ObservableObject {
 
     // MARK: tabs + scanning
     func tabChanged() {
-        if tab == 0 { startScanning() } else { central.stopScan() }
+        if tab == 0 {
+            // visible to others while the Receive screen is up; a transfer in progress is never cut off
+            if recvOn && !recvBusy && incoming == nil { stopReceiving() }
+            startScanning()
+        } else {
+            central.stopScan()
+            if !sendBusy { startReceiving() }        // does nothing if it is already on
+        }
     }
 
     func startScanning() {
@@ -79,7 +86,8 @@ final class Engine: ObservableObject {
     private func merge(_ p: Peer) {
         if let i = peers.firstIndex(where: { $0.id == p.id }) {
             var q = p; q.lastSeen = Date()
-            if peers[i] != q || p.peripheral !== peers[i].peripheral { peers[i] = q } else { peers[i].lastSeen = Date() }
+            if peers[i] != q || p.peripheral !== peers[i].peripheral { peers[i] = q }
+            else if q.lastSeen.timeIntervalSince(peers[i].lastSeen) > 1 { peers[i].lastSeen = q.lastSeen }  // not on every advert: each change redraws
         } else {
             peers.append(p)
             peers.sort { $0.name.localizedCompare($1.name) == .orderedAscending }
@@ -131,6 +139,11 @@ final class Engine: ObservableObject {
     // MARK: sending
     func send(to peer: Peer) {
         guard !sendBusy, !files.isEmpty else { return }
+        if recvBusy {
+            sendStatus = "Files are still arriving. Wait for them, or cancel on the Receive screen."
+            return
+        }
+        if recvOn { stopReceiving() }                // an offer accepted now would switch Wi-Fi under the send
         let all = files.flatMap { Engine.expand($0.url) }
         guard !all.isEmpty else { sendStatus = "Those folders have no files to send."; return }
         sendBusy = true; sendFailed = false; sendProgress = nil
@@ -179,7 +192,7 @@ final class Engine: ObservableObject {
                 guard let self else { return }
                 self.recvStatus = text; self.recvBusy = busy; self.recvProgress = frac; self.recvFailed = failed
                 if text.hasPrefix("Received") { self.hasReceived = true }
-                keepAwake(busy || self.sendBusy)
+                self.keepAwake(busy || self.sendBusy)
             }
         }
         receiver = r
