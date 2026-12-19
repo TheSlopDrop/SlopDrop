@@ -6,7 +6,12 @@
   <img src="docs/images/hero.png" width="250">
   <img src="docs/images/file_transfer.png" width="300">
 </div>
-
+<table>
+  <tr>
+    <td><img src="docs/images/hero.png" width="400"></td>
+    <td><img src="docs/images/file_transfer.png" width="400"></td>
+  </tr>
+</table>
 
 slopDrop finds nearby devices over Bluetooth, sets up a temporary Wi-Fi network between them, and moves your files over it.
 The receiver accepts each transfer, and nobody types a password.
