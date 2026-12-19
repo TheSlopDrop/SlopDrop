@@ -11,6 +11,7 @@ Files are saved in `Downloads/slopDrop`. On Android you can pick another folder.
 
 
 ![Receive screen](images/accept.png)
+<img src="images/accept.png" alt="Receive screen" width="300">
 ![Receive screen](images/hero_receive.png)
 
 
