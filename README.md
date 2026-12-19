@@ -2,6 +2,12 @@
 <h1 align="center">slopDrop</h1>
 <p align="center">Send files and folders between Android, Linux and Mac. No router, no internet, no cables.</p>
 
+<div style="display: flex; gap: 10px;">
+  <img src="docs/images/hero.png" width="300">
+  <img src="docs/images/accept.png" width="500">
+  <img src="docs/images/file_transfer.png" width="400">
+</div>
+
 <p align="center"><img src="docs/images/hero.png" width="300" alt="slopDrop on a phone and a computer"></p>
 
 
