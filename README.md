@@ -2,9 +2,8 @@
 <h1 align="center">slopDrop</h1>
 <p align="center">Send files and folders between Android, Linux and Mac. No router, no internet, no cables.</p>
 
-<!-- SCREENSHOT 1: remove this line and the closing line below after adding docs/images/hero.png
-<p align="center"><img src="docs/images/hero.png" width="700" alt="slopDrop on a phone and a computer"></p>
--->
+<p align="center"><img src="docs/images/hero.png" width="300" alt="slopDrop on a phone and a computer"></p>
+
 
 slopDrop finds nearby devices over Bluetooth, sets up a temporary Wi-Fi network between them, and moves your files over it.
 The receiver accepts each transfer, and nobody types a password.
