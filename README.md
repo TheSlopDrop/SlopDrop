@@ -30,16 +30,19 @@ Thx
 
 A Mac can join a Wi-Fi network but can't create one, so two Macs can't connect to each other (Just use airdrop bro).
 
-## Project status
+## How to use
 
-| App | State |
-| --- | --- |
-| Linux | Ready-made AppImage. File picking and drag and drop tested in a virtual desktop. |
-| Android | Build it yourself. Folder sending and drag and drop are new and not yet compiled or tested. |
-| Mac | Experimental: it has not been compiled or run yet. |
+### Linux
 
-Folder transfers have not yet been tested between real devices. Please [report what you find](../../issues).
+It's simple, just run the appImage and it works. Or you can install the native linux version (only tested on arch based systems)
 
+### Android
+
+Also simple, simply install the apk file and run it and surprise, it just works.
+
+### Mac
+
+Now this is some uncharted territory, even I don't know how well it will run on mac as I'm still fixing the android and linux versions but I will update it when it's confirmed
 
 ## Project layout
 
