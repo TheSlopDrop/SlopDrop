@@ -181,11 +181,14 @@ private fun lostMessage(e: IOException): String {
 private fun acceptClient(
     ss: ServerSocket, token: String, timeoutMs: Long,
     cancelled: () -> Boolean, failure: () -> String?, timeoutMsg: String,
+    /** Polled between accepts: a connection that WE opened instead (the other phone asked us to connect to it). */
+    alternative: () -> Socket? = { null },
 ): Socket {
     val end = System.currentTimeMillis() + timeoutMs
     while (true) {
         if (cancelled()) throw Cancel()
         failure()?.let { throw ShareError(it) }
+        alternative()?.let { return it }
         val left = end - System.currentTimeMillis()
         if (left <= 0) throw ShareError(timeoutMsg)
         ss.soTimeout = minOf(left, 300L).toInt()
@@ -393,6 +396,10 @@ class Sender(
     @Volatile private var advError: String? = null
     @Volatile private var talkFailed = false        // the direct Bluetooth connection didn't work
     @Volatile private var client: Socket? = null
+    @Volatile private var reverseTarget: Pair<String, Int>? = null   // where the receiver asked us to connect
+    @Volatile private var pending: Socket? = null                     // a connection we are opening to it right now
+    private var reverseTries = 0
+    private var nextReverse = 0L
     private val radio = BleRadio(ctx)
     @Volatile private var gattClient: GattClient? = null
     @Volatile private var gattServer: GattServer? = null
@@ -408,6 +415,7 @@ class Sender(
         // Stop the data stream with a clean FIN (not a reset): the receiver then sees "the sender cancelled". run() keeps
         // the Wi-Fi network up until the receiver has hung up (lingerClose); a hard close is only the fallback.
         try { client?.shutdownOutput() } catch (_: Exception) {}
+        try { pending?.close() } catch (_: Exception) {}
         Thread { try { Thread.sleep(3000) } catch (_: InterruptedException) {}; try { client?.close() } catch (_: Exception) {} }.start()
         Thread {
             val cancelByte = byteArrayOf(GattIds.CANCEL.toByte())
@@ -450,6 +458,7 @@ class Sender(
         while (!cancelled && client == null && System.currentTimeMillis() < end) {
             val v = g.read()
             if (v != null && v.isNotEmpty()) {
+                Net.parseReverse(v)?.let { reverseTarget = it }       // "connect to me at ip:port"
                 val b = v[0].toInt() and 0xFF
                 if (b == GattIds.ACCEPT && !accepted) { accepted = true; onAnswer(v) }
                 else if (b == GattIds.DECLINE || b == GattIds.CANCEL) { onAnswer(v); return }
@@ -459,6 +468,28 @@ class Sender(
     }
 
     @Volatile private var acceptedAt = 0L
+
+    /**
+     * The receiver can't reach us (our firewall / VPN blocks connections coming in) and listens instead: open the
+     * connection from this side. Called between accepts, so this never blocks for long.
+     */
+    private fun tryReverse(): Socket? {
+        val target = reverseTarget ?: return null
+        val now = System.currentTimeMillis()
+        if (now < nextReverse || reverseTries >= 40) return null
+        nextReverse = now + 500
+        reverseTries++
+        val s = Socket()
+        pending = s
+        return try {
+            s.connect(InetSocketAddress(target.first, target.second), 1500)
+            handshakeClient(s, hot.link.token)
+            s
+        } catch (e: Exception) {            // not reachable (yet): the normal way, them connecting to us, stays open
+            try { s.close() } catch (_: Exception) {}
+            null
+        } finally { pending = null }
+    }
 
     private fun run() {
         val t0 = System.currentTimeMillis()
@@ -478,9 +509,13 @@ class Sender(
             }
             if (cancelled) throw Cancel()
             val five = wm.is5GHzBandSupported
-            val offer = Offer(Wire.ANDROID, five, hot.seed, myName)
-            val announce = Wire.encode(Wire.OFFER, peer.rid, hot.seed, Wire.ANDROID, five, myName)
-            cb.status("Waiting for ${peer.name} to accept…")
+            // Behind a VPN / lockdown / firewall apps, connections coming IN are the ones that get blocked, so this
+            // phone asks to be the one that opens the connection (a phone that doesn't know this just connects to us).
+            val vpn = peer.plat == Wire.ANDROID && Net.vpnActive(ctx)
+            val offer = Offer(Wire.ANDROID, five, hot.seed, myName, vpn)
+            val announce = Wire.encode(Wire.OFFER, peer.rid, hot.seed, Wire.ANDROID, five, myName, vpn)
+            cb.status(if (vpn) "Waiting for ${peer.name} to accept… (VPN is on: this phone will connect to it)"
+                      else "Waiting for ${peer.name} to accept…")
             if (peer.plat == Wire.PC) {
                 val srv = GattServer(ctx) { v -> onAnswer(v) }
                 gattServer = srv
@@ -500,7 +535,8 @@ class Sender(
                       "Couldn't reach ${peer.name} over Bluetooth. Keep it on Receive, close by."
                   else null },
                 "${peer.name} didn't connect. It may have declined, or its Wi-Fi couldn't join this phone's " +
-                    "network – try again with the devices closer together.")
+                    "network – try again with the devices closer together.",
+                { tryReverse() })
             client = sock
             radio.stop()
             gattClient?.lowPower()
@@ -548,12 +584,49 @@ class Receiver(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private companion object {
-        /** One id per app run, so turning receiving off and on doesn't list this phone twice on the sender. */
-        val RID = randomHex(4)
         @Volatile var directFailures = 0
     }
 
-    private val rid = RID
+    private val rid = prefs.rid          // saved between runs: the sender never sees this phone twice
+
+    /**
+     * A join that starts the moment the offer arrives, while the "accept?" question is still on screen. Finding the
+     * sender's network, connecting and getting an address take seconds; they now pass while the person reads and
+     * taps, instead of after the tap. It is the very same join that used to start after Accept: nothing is sent or
+     * saved until the person accepts (the connection still needs the secret token), and it is undone on No.
+     */
+    private inner class EarlyJoin(val seed: String, link: Link, attempts: Int) {
+        val direct = DirectJoin(ctx)
+        @Volatile var done = false
+        @Volatile var ok = false
+        @Volatile var dropped = false
+        init {
+            Thread {
+                ok = try { direct.join(link.ssid, link.psk, attempts) } catch (_: Exception) { false }
+                done = true
+            }.apply { isDaemon = true }.start()
+            // nobody answered for a while: don't keep this phone in somebody else's network for ever
+            main.postDelayed({ if (early === this) cancelEarly() }, 40_000)
+        }
+        fun drop() { dropped = true; direct.leave() }
+    }
+
+    @Volatile private var early: EarlyJoin? = null
+    private var lastEarlyAt = 0L
+
+    private fun cancelEarly() {
+        early?.drop()
+        early = null
+    }
+
+    private fun maybeStartEarly(o: Offer) {
+        if (o.plat != Wire.ANDROID || !prefs.earlyJoin) return
+        if (!prefs.directWorked && directFailures >= 2) return      // the quiet join has never worked on this phone
+        val now = System.currentTimeMillis()
+        if (now - lastEarlyAt < 5_000) return                       // a stream of offers can't keep dragging this phone around
+        lastEarlyAt = now
+        early = EarlyJoin(o.seed, Crypto.derive(o.seed), if (prefs.directWorked) 3 else 2)
+    }
     @Volatile private var activeDirect: DirectJoin? = null
     val isBusy: Boolean get() = busy
     private val radio = BleRadio(ctx)
@@ -606,12 +679,13 @@ class Receiver(
         try { activeSock?.close() } catch (_: Exception) {}
         activeJoin?.leave()
         activeDirect?.leave()
+        cancelEarly()
         spec?.cool(); spec = null
     }
 
     private fun onMsg(m: Wire.Msg) {
         if (m.type != Wire.OFFER || m.rid != rid) return
-        onOffer(Offer(m.plat, m.five, m.salt, m.name))
+        onOffer(Offer(m.plat, m.five, m.salt, m.name, m.reverse))
     }
 
     private fun onOffer(o: Offer) {
@@ -620,17 +694,19 @@ class Receiver(
         sessionCancelled = false
         ignored.add(o.seed)
         gatt?.setValue(byteArrayOf(0))
+        maybeStartEarly(o)                  // the join runs while the question is on screen
         if (o.plat != Wire.ANDROID) {
             // get the group going now, in parallel with the question
             spec = try { Hotspot(ctx, if (o.five) prefs.band else 2, o.seed).also { it.warm() } } catch (e: Exception) { null }
         }
         ask(o.name) { yes ->
-            if (stopped || sessionCancelled) return@ask
+            if (stopped || sessionCancelled) { cancelEarly(); return@ask }
             if (yes) {
                 gatt?.setValue(byteArrayOf(GattIds.ACCEPT.toByte()))
                 Thread { session(o) }.start()
             } else {
                 gatt?.setValue(byteArrayOf(GattIds.DECLINE.toByte()))
+                cancelEarly()                // back out of the network we joined while asking
                 spec?.cool(); spec = null
                 cb.status("Declined. Waiting for a sender…")
                 resume()
@@ -647,6 +723,7 @@ class Receiver(
         if (!busy || sessionCancelled || stopped) return
         sessionCancelled = true
         dismissAsk()
+        cancelEarly()
         Thread {
             val s = activeSock
             if (s != null) {
@@ -666,6 +743,7 @@ class Receiver(
         if (stopped || !busy) return
         sessionCancelled = true
         dismissAsk()
+        cancelEarly()
         spec?.cool(); spec = null
         activeJoin?.leave()
         activeDirect?.leave()
@@ -675,6 +753,7 @@ class Receiver(
     }
 
     private fun resume() {
+        cancelEarly()
         busy = false
         if (!stopped) listen()
     }
@@ -699,10 +778,23 @@ class Receiver(
                     "${o.name} didn't connect. Its Wi-Fi may not have been able to join – try again.")
             } else {
                 cb.status("Connecting to ${o.name}…")
-                var s: Socket? = connectDirect(link, port)
-                if (s == null) cb.status("Connecting… (if Android asks, tap Connect)")
-                // The network can drop or be replaced right after Android reports it (that is when binding a socket
-                // to it fails with "Operation not permitted"). Re-join up to 3 times before giving up.
+                // 1. Join the sender's Wi-Fi Direct group without Android's "Connect?" prompt, then open the TCP
+                //    connection from whichever side is able to: normally this phone; if the sender is behind a VPN or
+                //    firewall it asked to connect to us instead (and we do the same when connecting out fails).
+                var s: Socket? = null
+                var shaken = false
+                val direct = joinDirect(link, o.seed)
+                if (direct != null) {
+                    val sendersTurn = o.reverse && !Net.vpnActive(ctx)   // our own VPN wins: then we open it
+                    s = if (sendersTurn) serve(link, port, 12_000) ?: dial(link, port, 6_000)
+                        else dial(link, port, 5_000) ?: serve(link, port, 12_000) ?: dial(link, port, 4_000)
+                    if (s != null) { directFailures = 0; prefs.directWorked = true; shaken = true }
+                    else { direct.leave(); activeDirect = null; directFailures++; directWhy = "it joined but couldn't connect" }
+                }
+                if (s == null) cb.status("Connecting… couldn't join directly ($directWhy). If Android asks, tap Connect.")
+                // 2. The old way (Android shows a "Connect?" prompt). The network can drop or be replaced right after
+                //    Android reports it (that is when binding a socket to it fails with "Operation not permitted").
+                //    Re-join up to 3 times before giving up.
                 for (attempt in 1..3) {
                     if (s != null) break
                     join.join(link.ssid, link.psk)
@@ -715,7 +807,7 @@ class Receiver(
                     }
                 }
                 sock = s ?: throw ShareError("The Wi-Fi connection to the sender kept dropping. Try again with the phones closer together.")
-                handshakeClient(sock, link.token)
+                if (!shaken) handshakeClient(sock, link.token)
             }
             activeSock = sock
             readyMs = System.currentTimeMillis() - t0      // Accept -> connected: the automatic part of the wait
@@ -766,31 +858,84 @@ class Receiver(
         if (!stopped && !sessionCancelled) cb.status("Failed: $why")
     }
 
-    /** The dialog-free way in. null = it didn't work on these phones; use the Wi-Fi join instead. */
-    private fun connectDirect(link: Link, port: Int): Socket? {
-        if (directFailures >= 2) return null        // keeps failing here: don't make people wait for it
+    @Volatile private var directWhy = ""
+
+    /** The dialog-free way in. null = it didn't work (now, or on these phones); the Wi-Fi join is used instead. */
+    private fun joinDirect(link: Link, seed: String): DirectJoin? {
+        early?.let { if (it.seed != seed) cancelEarly() }          // left over from another offer: undo it
+        // the join that was started when the offer arrived: usually finished by now, so this is instant
+        val started = early?.takeIf { it.seed == seed && !it.dropped }
+        if (started != null) {
+            early = null
+            activeDirect = started.direct
+            val end = System.currentTimeMillis() + 25_000
+            while (!started.done && !stopped && !sessionCancelled && System.currentTimeMillis() < end) Thread.sleep(25)
+            if (stopped || sessionCancelled) { started.direct.leave(); activeDirect = null; throw Cancel() }
+            if (started.done && started.ok) return started.direct
+            started.direct.leave()
+            activeDirect = null
+            directWhy = started.direct.lastError.ifEmpty { "unknown reason" }
+            android.util.Log.w("slopDrop", "early join failed: $directWhy")
+            directFailures++
+            return null
+        }
+        val worked = prefs.directWorked
+        if (!worked && directFailures >= 2) { directWhy = "it hasn't worked on this phone"; return null }
         val direct = DirectJoin(ctx)
         activeDirect = direct
-        try {
-            if (direct.join(link.ssid, link.psk)) {
-                val end = System.currentTimeMillis() + 6000     // our address arrives a moment after joining
-                while (!stopped && !sessionCancelled && System.currentTimeMillis() < end) {
-                    val s = Socket()
-                    try {
-                        s.connect(InetSocketAddress(link.hostIps[0], port), 1200)
-                        directFailures = 0
-                        return s
-                    } catch (_: IOException) {
-                        try { s.close() } catch (_: Exception) {}
-                        Thread.sleep(100)
-                    }
-                }
-            }
-        } catch (_: Exception) {}
+        // on a phone where it has worked before, a miss is more likely bad luck than "unsupported": try harder
+        val ok = try { direct.join(link.ssid, link.psk, if (worked) 3 else 2) } catch (e: Exception) { false }
+        if (ok) return direct
         direct.leave()
+        activeDirect = null
         if (stopped || sessionCancelled) throw Cancel()
+        directWhy = direct.lastError.ifEmpty { "unknown reason" }
+        android.util.Log.w("slopDrop", "direct join failed: $directWhy")
         directFailures++
         return null
+    }
+
+    /** This phone opens the connection to the sender (and shows the token). Null if it can't within [ms]. */
+    private fun dial(link: Link, port: Int, ms: Long): Socket? {
+        val end = System.currentTimeMillis() + ms
+        while (!stopped && !sessionCancelled && System.currentTimeMillis() < end) {
+            val s = Socket()
+            try {
+                s.connect(InetSocketAddress(link.hostIps[0], port), 800)
+                s.tcpNoDelay = true                 // the little handshake messages must not wait to be bundled
+                handshakeClient(s, link.token)
+                return s
+            } catch (_: IOException) {              // not reachable yet (our address arrives a moment after joining)
+                try { s.close() } catch (_: Exception) {}
+                Thread.sleep(50)
+            }
+        }
+        if (stopped || sessionCancelled) throw Cancel()
+        return null
+    }
+
+    /** The sender opens the connection: listen, and tell it where over Bluetooth. Null if nobody comes within [ms]. */
+    private fun serve(link: Link, port: Int, ms: Long): Socket? {
+        // our address on the shared network arrives a moment after joining (DHCP): wait for it
+        var ip: ByteArray? = null
+        val ipEnd = System.currentTimeMillis() + 6000
+        while (ip == null && !stopped && !sessionCancelled && System.currentTimeMillis() < ipEnd) {
+            ip = Net.addressNear(link.hostIps[0])
+            if (ip == null) Thread.sleep(200)
+        }
+        if (stopped || sessionCancelled) throw Cancel()
+        if (ip == null) return null
+        val ss = try { ServerSocket(port) } catch (_: IOException) { return null }
+        cb.status("Connecting… waiting for the sender to connect to this phone")
+        gatt?.setValue(Net.reverseInfo(ip, port))
+        try {
+            return acceptClient(ss, link.token, ms, { stopped || sessionCancelled }, { null }, "")
+        } catch (e: ShareError) {
+            return null                             // nobody came: try the other way round
+        } finally {
+            try { ss.close() } catch (_: Exception) {}
+            if (!stopped && !sessionCancelled) gatt?.setValue(byteArrayOf(GattIds.ACCEPT.toByte()))   // don't hide a Cancel
+        }
     }
 
     private class NetworkLost : Exception()

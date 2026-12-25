@@ -5,11 +5,11 @@ Install it on both devices you want to share between.
 ## Linux
 
 ### AppImage (easiest)
-1. Download `slopDrop-x86_64.AppImage` from the [Releases page](../../../releases).
+1. Download `slopDrop-<version>-x86_64.AppImage` (for example `slopDrop-17.6-x86_64.AppImage`) from the [Releases page](../../../releases).
 2. Allow it to run and open it:
 
-       chmod +x slopDrop-x86_64.AppImage
-       ./slopDrop-x86_64.AppImage
+       chmod +x slopDrop-17.6-x86_64.AppImage
+       ./slopDrop-17.6-x86_64.AppImage
 
 It is for 64-bit Intel and AMD computers. If it mentions FUSE, install `libfuse2` (`libfuse2t64` on Ubuntu 24.04 and later).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds slopDrop-x86_64.AppImage. Needs internet (downloads a relocatable Python that includes Tk).
+# Builds slopDrop-<version>-x86_64.AppImage (the version comes from src/slopdrop/__init__.py). Needs internet (downloads a relocatable Python that includes Tk).
 # Run on any Linux x86_64 machine with python3 + pip:   ./build-appimage.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -36,7 +36,7 @@ fi
 
 # recipe: entrypoint + desktop file + icon + "install this project" requirement (absolute path of the copy)
 cp "$WORK/src/packaging/slopdrop.desktop" "$WORK/src/packaging/slopdrop.png" "$WORK/recipe/"
-printf '%s\n' "$WORK/src" > "$WORK/recipe/requirements.txt"
+printf '%s\n' "$WORK/src" PySide6-Essentials > "$WORK/recipe/requirements.txt"
 cat > "$WORK/recipe/entrypoint.sh" <<'EOS'
 #! /bin/bash
 # -s: ignore the user's site-packages so the bundled app always runs against its own Python
@@ -57,8 +57,10 @@ cd "$WORK"
 "$WORK/venv/bin/python-appimage" build app -p "$PYVER" ${BASE[@]+"${BASE[@]}"} "$WORK/recipe"
 OUT="$(ls -1 "$WORK"/*.AppImage | head -n1)"
 [ -n "$OUT" ] || { echo "The build produced no AppImage." >&2; exit 1; }
-mv "$OUT" "$HERE/slopDrop-x86_64.AppImage"
-chmod +x "$HERE/slopDrop-x86_64.AppImage"
+VERSION="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' "$HERE/src/slopdrop/__init__.py")"
+NAME="slopDrop-${VERSION:-unknown}-x86_64.AppImage"
+mv "$OUT" "$HERE/$NAME"
+chmod +x "$HERE/$NAME"
 echo
-echo "Built: $HERE/slopDrop-x86_64.AppImage"
-echo "Try:   $HERE/slopDrop-x86_64.AppImage doctor"
+echo "Built: $HERE/$NAME"
+echo "Try:   $HERE/$NAME doctor"

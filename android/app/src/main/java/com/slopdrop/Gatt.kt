@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit
  * One characteristic. Messages are tiny (<= 18 bytes) so no MTU tricks are needed:
  *   offer  [1][platform flags][seed 6][sender name <= 10 bytes]   (sender -> receiver)
  *   answer [0x10] accepted / [0x11] declined                       (receiver -> sender)
+ *   answer [0x10][1][ip 4][port 2]  accepted, and "connect to me at this address" (see Net.reverseInfo)
  * The client writes its message and polls (reads) for the other side's.
  */
 object GattIds {
@@ -32,10 +33,10 @@ object GattIds {
     const val CANCEL = 0x12   // either side: "I cancelled this transfer"
 }
 
-class Offer(val plat: Int, val five: Boolean, val seed: String, val name: String) {
+class Offer(val plat: Int, val five: Boolean, val seed: String, val name: String, val reverse: Boolean = false) {
     fun toBytes(): ByteArray {
         val n = Wire.fit(name, 10)
-        return byteArrayOf(1, (plat or (if (five) 0x10 else 0)).toByte()) + Wire.unhex(seed) + n
+        return byteArrayOf(1, (plat or (if (five) 0x10 else 0) or (if (reverse) 0x20 else 0)).toByte()) + Wire.unhex(seed) + n
     }
 
     companion object {
@@ -43,7 +44,8 @@ class Offer(val plat: Int, val five: Boolean, val seed: String, val name: String
             if (b.size < 8 || b[0].toInt() != 1) return null
             val flags = b[1].toInt() and 0xFF
             val name = String(b, 8, b.size - 8, Charsets.UTF_8).filter { !it.isISOControl() }.trim()
-            return Offer(flags and 0x0F, (flags and 0x10) != 0, Wire.hex(b.copyOfRange(2, 8)), name.ifEmpty { "Device" })
+            return Offer(flags and 0x0F, (flags and 0x10) != 0, Wire.hex(b.copyOfRange(2, 8)), name.ifEmpty { "Device" },
+                (flags and 0x20) != 0)
         }
     }
 }

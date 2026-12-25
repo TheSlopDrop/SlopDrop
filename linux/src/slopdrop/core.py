@@ -41,6 +41,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import admin
+
 VERBOSE = False
 HOOKS = {}  # the window plugs in here: status, progress, confirm, message, received
 HOTSPOT_CON = "slopdrop-hotspot"
@@ -587,8 +589,11 @@ class LinkHelper:
             return False, "no way to get administrator rights (install sudo or polkit)"
         self.kind = firewall_kind() if ports else None
         script = link_helper_script(base, vif, mac, ports, fw_ifaces, self.kind, cons)
+        # after the one-time setup the restricted helper does this without a password
+        cmd = (admin.command(base, vif, mac, ports, self.kind) if os.geteuid() != 0 and admin.installed()
+               else prefix + ["sh", "-c", script])
         try:
-            proc = subprocess.Popen(prefix + ["sh", "-c", script], stdin=subprocess.PIPE,
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             line = proc.stdout.readline().strip()
         except OSError as e:
@@ -616,6 +621,20 @@ class LinkHelper:
             except Exception:
                 self.proc.kill()
             self.proc = None
+
+
+def sweep_profiles():
+    """Delete connection profiles an earlier run left behind (crash, forced quit, older versions)."""
+    if not shutil.which("nmcli"):
+        return
+    allowed = run(["nmcli", "-t", "general", "permissions"]).stdout
+    if "settings.modify.system:yes" not in allowed:
+        return
+    rows = run(["nmcli", "-t", "-f", "NAME,ACTIVE", "connection", "show"]).stdout.splitlines()
+    for row in rows:
+        name, _, active = row.rpartition(":")
+        if re.fullmatch(r"slopdrop-[0-9a-f]{6}", name) and active == "no":    # "yes": another window is using it
+            run(["nmcli", "connection", "delete", name])
 
 
 class TempLink:
@@ -776,6 +795,23 @@ def bt_power_on():
         run(["rfkill", "unblock", "bluetooth"])
         btctl("power", "on")
     return bt_show().get("Powered") == "yes"
+
+
+def bt_problem():
+    """Why Bluetooth can't be used right now: None if it can, else (message, can_we_fix_it, command for the user)."""
+    if not bt_supported():
+        return "Bluetooth tools are missing (the bluez package).", False, ""
+    info = bt_show()
+    if info.get("Powered") == "yes":
+        return None
+    blocks = run(["rfkill", "list", "bluetooth"]).stdout if shutil.which("rfkill") else ""
+    if "Hard blocked: yes" in blocks:
+        return "Bluetooth is off by a hardware switch or airplane-mode key. Switch it on.", False, ""
+    if shutil.which("systemctl") and not _service_active("bluetooth"):
+        return "The Bluetooth service isn't running.", False, "sudo systemctl start bluetooth"
+    if info or "Soft blocked: yes" in blocks:
+        return "Bluetooth is turned off.", True, "rfkill unblock bluetooth && bluetoothctl power on"
+    return "No Bluetooth adapter was found on this computer.", False, ""
 
 
 def encode_presence(name, rid):

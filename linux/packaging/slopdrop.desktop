@@ -6,6 +6,7 @@ Comment=Drop files to nearby phones, PCs and Macs over Wi-Fi, found over Bluetoo
 Exec=slopdrop %F
 Icon=slopdrop
 Terminal=false
+StartupWMClass=Slopdrop
 MimeType=image/jpeg;image/png;image/gif;image/webp;image/heic;video/mp4;video/x-matroska;video/quicktime;audio/mpeg;audio/flac;application/pdf;application/zip;application/x-tar;application/gzip;application/octet-stream;text/plain;
 Categories=Network;FileTransfer;
 Keywords=slopdrop;share;send;receive;wifi;bluetooth;files;drop;

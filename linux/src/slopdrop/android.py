@@ -13,6 +13,7 @@ import secrets
 import shutil
 import socket
 import struct
+import sys
 import subprocess
 import threading
 import time
@@ -90,11 +91,18 @@ def _fit(name, limit):
     return name.encode("utf-8", "ignore")[:limit].decode("utf-8", "ignore").encode("utf-8")
 
 
-def wire_encode(mtype, rid, salt, plat, name, five=False):
+FCH = 0x40                   # offer flag: the network is already up, on the channel in the next byte
+_FREQS = [2407 + 5 * c for c in range(1, 14)] + [5000 + 5 * c for c in (36, 40, 44, 48, 149, 153, 157, 161, 165)]
+_HINTED = {}                 # network name -> channel frequency, learned from an offer
+
+
+def wire_encode(mtype, rid, salt, plat, name, five=False, freq=None):
     pb = bytes([plat | (F_5G if five else 0)])
     head = bytes([0x57, mtype]) + bytes.fromhex(rid)
     if mtype == T_RX:
         return head + pb + _fit(name, 16)
+    if freq in _FREQS:
+        return head + bytes.fromhex(salt) + bytes([pb[0] | FCH, _FREQS.index(freq) + 1]) + _fit(name, 9)
     return head + bytes.fromhex(salt) + pb + _fit(name, 10)
 
 
@@ -108,8 +116,11 @@ def wire_decode(b):
         salt, pb, nm = b[6:12].hex(), b[12], b[13:]
     else:
         return None
+    freq = None
+    if t == T_OFFER and pb & FCH and nm:
+        freq, nm = (_FREQS[nm[0] - 1] if 0 < nm[0] <= len(_FREQS) else None), nm[1:]
     name = "".join(c for c in nm.decode("utf-8", "ignore") if c.isprintable()).strip()
-    return {"type": t, "rid": b[2:6].hex(), "salt": salt, "plat": pb & 0x0F, "five": bool(pb & F_5G),
+    return {"type": t, "rid": b[2:6].hex(), "salt": salt, "plat": pb & 0x0F, "five": bool(pb & F_5G), "freq": freq,
             "name": name or "Device"}
 
 
@@ -137,6 +148,9 @@ def parse_mfr(text):
 # ==========================================================================
 # link parameters: both ends compute the same thing from (rid, salt) - nothing is typed or sent
 # ==========================================================================
+_STATIC = {"bad": False}      # set once a phone didn't answer to a fixed address: ask for one instead from then on
+
+
 def derive_x(seed, sender_plat, receiver_plat):
     """Everything both ends need, worked out from the 6-byte seed the SENDER picked (it travels in the
     Bluetooth offer). 'host' = who creates the temporary Wi-Fi network: an Android phone whenever one is
@@ -159,6 +173,12 @@ def derive_x(seed, sender_plat, receiver_plat):
     else:
         d.update(ssid="DIRECT-ws-" + tag, host="sender" if sender_plat == P_ANDROID else "receiver",
                  host_ip="192.168.49.1", join_ip=None, dhcp=True, static=False)
+        if not _STATIC["bad"]:
+            # An Android Wi-Fi Direct group is 192.168.49.0/24 with the phone at .1, and accepts any address in it. Taking
+            # one ourselves (high in the range, away from where its DHCP hands out) means there is no lease to wait for:
+            # asking for one added several seconds, sometimes far more. If a phone uses another range, reach() notices
+            # and falls back to asking.
+            d.update(join_ip=f"192.168.49.{100 + n % 150}", dhcp=False, static=True)
     return d
 
 
@@ -272,14 +292,27 @@ def my_five(caps=None):
 # ==========================================================================
 # Bluetooth LE: advertise and listen (nothing is ever connected or paired)
 # ==========================================================================
+_FAST_ADVERT = [True]       # cleared if this BlueZ rejects the shorter interval
+
+
 class BleAdvert:
     def __init__(self):
         self.proc = None
         self.stopped = False
 
     def start(self, payload):
+        try:
+            return self._start(payload)
+        except Exception:
+            if not _FAST_ADVERT:
+                raise
+            _FAST_ADVERT.clear()          # try again at the normal broadcast rate
+            return self._start(payload)
+
+    def _start(self, payload):
         data = " ".join(f"0x{b:02x}" for b in payload)
-        script = ["menu advertise", f"manufacturer 0x{MFR_ID:04x} {data}", "back", "advertise on"]
+        script = ["menu advertise", f"manufacturer 0x{MFR_ID:04x} {data}",
+                  *(["interval 100 150"] if _FAST_ADVERT else []), "back", "advertise on"]
         err = ""
         for attempt in range(2):
             prefix = [] if attempt == 0 else ws.privilege_prefix()
@@ -322,6 +355,9 @@ class BleAdvert:
                 break
             ws.dbg(f"advertise: {l}")
             low = l.lower()
+            if _FAST_ADVERT and ("interval" in low and ("invalid" in low or "failed" in low) or "invalid command" in low):
+                _FAST_ADVERT.clear()          # not supported here: carry on at the normal rate
+                continue
             if "failed" in low or "invalid" in low:
                 err = l
                 break
@@ -474,6 +510,26 @@ class BleListener:
                 return merged
         return s
 
+    heard, _empty_since = None, 0.0
+    _HEARD = re.compile(r"\[CHG\]\s+Device\s+([0-9A-F:]{17})\s+(?:RSSI|ManufacturerData)", re.I)
+
+    def _note(self, line):
+        m = self._HEARD.search(line)
+        if m:
+            if self.heard is None:
+                self.heard = {}
+            self.heard[m.group(1).upper()] = time.time()
+
+    def _rescan_if_empty(self):
+        """Nothing listed for a while: restart discovery, which makes BlueZ report every device afresh."""
+        now = time.time()
+        if self.peers() or not self._empty_since:
+            self._empty_since = now
+        elif now - self._empty_since > 6:
+            self._empty_since = now
+            self._write("scan off")
+            self._write("scan on")
+
     def _update(self, snap, baseline=False):
         now = time.time()
         with self.lock:
@@ -493,6 +549,8 @@ class BleListener:
                     seen = now
                 else:
                     seen = self.found.get(mac, {}).get("seen", 0.0)
+                if not baseline:
+                    seen = max(seen, (self.heard or {}).get(mac.upper(), 0.0))
                 msg.update(mac=mac, seen=seen)
                 self.found[mac] = msg
 
@@ -502,6 +560,10 @@ class BleListener:
         self.proc = subprocess.Popen(["bluetoothctl"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, bufsize=1)
         threading.Thread(target=self._log, daemon=True).start()
+        try:     # devices BlueZ merely remembers from earlier don't count as present
+            self._update(self._snap(), baseline=True)
+        except Exception as e:
+            ws.dbg(f"baseline scan failed: {e!r}")
         for c in ("set-scan-filter-transport le", "set-scan-filter-duplicate-data on",
                   "menu scan", "transport le", "duplicate-data on", "back", "scan on"):
             try:
@@ -510,10 +572,6 @@ class BleListener:
             except OSError:
                 break
             time.sleep(0.05)
-        try:     # devices BlueZ merely remembers from earlier don't count as present
-            self._update(self._snap(), baseline=True)
-        except Exception as e:
-            ws.dbg(f"baseline scan failed: {e!r}")
         threading.Thread(target=self._poll, daemon=True).start()
 
     def _write(self, cmd):
@@ -537,19 +595,21 @@ class BleListener:
     def _log(self):
         for line in self.proc.stdout:
             line = ws.ANSI.sub("", line).strip()
+            self._note(line)
             if re.search(r"fail|error|not ready|discovery|unavailable", line, re.I):
                 ws.dbg(f"scan: {line[:140]}")
 
     def _poll(self):
         while not self.stop_evt.is_set():
             if self.paused:
-                self.stop_evt.wait(0.35)
+                self.stop_evt.wait(0.15)
                 continue
             try:
                 self._update(self._snap())
+                self._rescan_if_empty()
             except Exception as e:
                 ws.dbg(f"scan poll: {e!r}")
-            self.stop_evt.wait(0.35)
+            self.stop_evt.wait(0.15)
 
     def _fresh(self, mtype, window):
         now = time.time()
@@ -732,7 +792,7 @@ def find_sender_x(rid, ignored):
             m = dict(m, salt=r["salt"], name=r["name"], five=r["five"])
             extra = {"gatt": r["gatt"]}
         if m["salt"] not in ignored:
-            return {"ssid": derive_x(m["salt"], m["plat"], P_PC)["ssid"], "salt": m["salt"], "freq": None,
+            return {"ssid": derive_x(m["salt"], m["plat"], P_PC)["ssid"], "salt": m["salt"], "freq": m.get("freq"),
                     "sender": m["name"] or "Another device", "plat": m["plat"], "mac": m["mac"], **extra}
     return None
 
@@ -865,15 +925,44 @@ class GattLink:
 # WiFi: same TempLink as the original (uses a second virtual WiFi interface when the card allows it,
 # so your normal WiFi stays connected), with DHCP-join and 5 GHz options
 # ==========================================================================
+_SECOND_INTERFACE_FAILED = set()          # adapters that claim a second interface but couldn't start a network on it
+
+
 class TempLinkX(ws.TempLink):
+    host_freq = None
+
     def host(self, ssid, psk, host_ip, ports=(), want5=False, dhcp_server=False):
+        """Start the network beside the normal WiFi if the adapter manages that; otherwise borrow the adapter."""
+        caps = self.caps
+        adapter = caps.get("iface")
+        since = load_cfg().get("no_second_interface", {}).get(adapter, 0)
+        if caps.get("mode") == "shared" and (adapter in _SECOND_INTERFACE_FAILED or time.time() - since < 86400):
+            self.caps, self.allow_pause = dict(caps, ap=False), True      # don't lose time trying again
+        try:
+            return self._host(ssid, psk, host_ip, ports, want5, dhcp_server)
+        except ws.LinkError as e:
+            if getattr(self, "kind", None) != "virtual":
+                raise
+            ws.dbg(f"second interface failed ({e}); using the whole adapter instead")
+            ws.status("Using your WiFi adapter for this transfer. It reconnects afterwards.")
+            _SECOND_INTERFACE_FAILED.add(adapter)
+            save_cfg({"no_second_interface": {**load_cfg().get("no_second_interface", {}), adapter: time.time()}})
+            self.close()                                                  # remove the half-made interface
+            self.__init__(dict(caps, ap=False), allow_pause=True)
+            return self._host(ssid, psk, host_ip, ports, want5, dhcp_server)
+
+    def _host(self, ssid, psk, host_ip, ports, want5, dhcp_server):
         """dhcp_server: hand out addresses to whoever joins (an Mac can't use a fixed one)."""
         self._prepare("host", ports)
+        self._active = True        # starting a network takes the adapter over: close() must reconnect the normal WiFi
         freq = self.caps.get("freq") if self.kind == "virtual" else None
         if freq is None and not want5:
             plans = [("bg", 6)]          # 2.4 GHz works everywhere
         else:
             plans = ws.freq_plans(freq)  # 5 GHz first (faster), 2.4 GHz as the fallback
+        used = load_cfg().get("ap_plan")
+        if used and tuple(used) in plans:
+            plans = [tuple(used)] + [x for x in plans if x != tuple(used)]
         last = None
         for band, channel in plans:
             r = ws.run(["nmcli", "connection", "add", "type", "wifi", "ifname", self.iface,
@@ -885,38 +974,76 @@ class TempLinkX(ws.TempLink):
                         "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk, "wifi-sec.proto", "rsn",
                         "wifi-sec.pairwise", "ccmp", "wifi-sec.group", "ccmp"])
             if r.returncode == 0:
-                r = ws.run(["nmcli", "connection", "up", self.con, "ifname", self.iface])
+                r = ws.run(["nmcli", "--wait", "8" if self.kind == "virtual" else "12", "connection", "up", self.con, "ifname", self.iface])
             ws.dbg(f"network on band {band} channel {channel}: exit {r.returncode} {(r.stderr or '').strip()[:100]}")
             if r.returncode == 0:
+                if len(plans) > 1:          # a real choice; not "2.4 GHz because the other side has nothing else"
+                    save_cfg({"ap_plan": [band, channel]})
+                self.host_freq = (2407 if band == "bg" else 5000) + 5 * channel
                 return
             ws.run(["nmcli", "connection", "delete", self.con])
             last = r
         raise ws.LinkError("could not start the temporary network: " + (last.stderr or last.stdout).strip())
 
-    def join(self, ssid, psk, my_ip, ports=(), timeout=45, ap_freq=None, dhcp=False, cancel=None, hidden=False):
+    _active = False       # has this link taken the WiFi adapter over yet? (one that is only prepared has not)
+
+    def stage(self, ssid, psk, my_ip, ports=(), ap_freq=None, dhcp=False, hidden=False):
+        """Everything that does NOT disturb the normal WiFi: decide how to join and create the connection profile.
+        This is done while the "accept?" question is still on screen, so activate() has little left to do."""
         self._prepare("join", ports, ap_freq)
         ip = (["ipv4.method", "auto", "ipv4.never-default", "yes", "ipv4.may-fail", "no"] if dhcp else
               ["ipv4.method", "manual", "ipv4.addresses", my_ip + "/24", "ipv4.never-default", "yes"])
         extra = ["802-11-wireless.powersave", "2"]           # 2 = power saving OFF (adds latency, costs speed)
-        if hidden:                                             # the scan didn't list it: probe for it directly
+        pin = ssid in _HINTED and channel_of(_HINTED[ssid])
+        self._pinned = bool(pin)
+        if pin:
+            extra += ["802-11-wireless.band", pin[0], "802-11-wireless.channel", str(pin[1])]
+        if hidden or pin:                                             # the scan didn't list it: probe for it directly
             extra += ["802-11-wireless.hidden", "yes"]
-        r = ws.run(["nmcli", "connection", "add", "type", "wifi", "ifname", self.iface, "con-name", self.con,
-                    "autoconnect", "no", "ssid", ssid, *ip, *extra, "ipv6.method", "disabled",
-                    "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk])
+        # a fixed address is not checked for conflicts first (that takes up to a second; nobody else is on this network)
+        quick = [] if dhcp else ["ipv4.dad-timeout", "0"]
+
+        def add(*more):
+            return ws.run(["nmcli", "connection", "add", "type", "wifi", "ifname", self.iface, "con-name", self.con,
+                           "autoconnect", "no", "ssid", ssid, *ip, *extra, *more, "ipv6.method", "disabled",
+                           "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk])
+        r = add(*quick)
+        if r.returncode != 0 and quick:
+            r = add()                                          # an older NetworkManager without that setting
         if r.returncode != 0:
             raise ws.LinkError("could not prepare the connection: " + (r.stderr or r.stdout).strip())
-        end, last = time.time() + timeout, None
+
+    def close(self):
+        if self.kind == "pause" and not self._active:
+            self.kind = "unused"                               # never took the WiFi over: nothing to put back
+        super().close()
+
+    def join(self, ssid, psk, my_ip, ports=(), timeout=45, ap_freq=None, dhcp=False, cancel=None, hidden=False):
+        self.stage(ssid, psk, my_ip, ports, ap_freq, dhcp, hidden)
+        self.activate(ssid, timeout, cancel)
+
+    def activate(self, ssid, timeout=45, cancel=None):
+        """Switch to the prepared connection (this is the step that takes the adapter off the normal WiFi)."""
+        self._active = True
+        end, last, refused = time.time() + timeout, None, 0
         while time.time() < end:
             if cancel is not None and cancel.is_set():
                 raise Declined()
-            last = ws.run(["nmcli", "connection", "up", self.con, "ifname", self.iface])
+            last = ws.run(["nmcli", "--wait", "25", "connection", "up", self.con, "ifname", self.iface])
             if last.returncode == 0:
                 ws.dbg("joined " + ssid + " on " + str(self.iface))
                 return
             ws.dbg(f"joining: {(last.stderr or last.stdout).strip()[:120]}")
-            ws.run(["nmcli", "device", "wifi", "rescan", "ifname", self.iface])
-            time.sleep(0.5)
-            if "Secrets were required" in (last.stderr + last.stdout):
+            ws.run(["nmcli", "connection", "down", self.con])
+            if getattr(self, "_pinned", False):               # that channel didn't work: search them all
+                self._pinned = False
+                _HINTED.pop(ssid, None)
+                ws.run(["nmcli", "connection", "modify", self.con, "802-11-wireless.channel", "0",
+                        "802-11-wireless.band", ""])
+            ws.run(["nmcli", "device", "wifi", "rescan", "ifname", self.iface, "ssid", ssid])
+            time.sleep(1.5)
+            refused += "Secrets were required" in (last.stderr + last.stdout)
+            if refused >= 3:
                 raise ws.LinkError("the network refused the connection")
         raise ws.LinkError("could not join the network: " + ((last.stderr or last.stdout).strip() if last else ""))
 
@@ -1046,6 +1173,10 @@ def _drain(sock, secs=2.0):
         pass
 
 
+CHUNK = 1 << 20            # one network/disk block
+SMALL_FILE = 256 << 10     # files up to this size are batched
+
+
 def _send_stream(conn, files, total):
     ws.end_status()
     bar = ws.Bar("Sending", total)
@@ -1055,32 +1186,46 @@ def _send_stream(conn, files, total):
     head = struct.pack(">i", len(names))
     for n, _, size in names:
         head += _str(n) + struct.pack(">q", size)
-    try:
-        conn.sendall(head)
-    except OSError:
+    sent = 0
+    pending = bytearray(head)       # small files are packed together: one large write instead of a packet each
+
+    def push(write):
         if _peer_cancelled(conn):
             raise PeerCancelled()
-        raise
-    sent = 0
+        try:
+            return write()
+        except OSError:
+            if _peer_cancelled(conn):
+                raise PeerCancelled()
+            raise
+
+    def flush():
+        if pending:
+            push(lambda: conn.sendall(pending))
+            pending.clear()
+            bar.update(sent)
+
     for _, p, size in names:
-        left = size
         with open(p, "rb") as f:
+            if size <= SMALL_FILE:
+                data = f.read(size)
+                if len(data) != size:
+                    raise ws.ShareError(f"{p.name} changed while sending.")
+                pending += data
+                sent += size
+                if len(pending) >= CHUNK:
+                    flush()
+                continue
+            flush()
             pos = 0
-            while left > 0:
-                if _peer_cancelled(conn):
-                    raise PeerCancelled()
-                try:
-                    n = conn.sendfile(f, offset=pos, count=min(4 << 20, left))
-                except OSError:
-                    if _peer_cancelled(conn):
-                        raise PeerCancelled()
-                    raise
+            while pos < size:
+                n = push(lambda: conn.sendfile(f, offset=pos, count=min(4 * CHUNK, size - pos)))
                 if not n:
                     raise ws.ShareError(f"{p.name} changed while sending.")
                 pos += n
-                left -= n
                 sent += n
                 bar.update(sent)
+    flush()
     answer = b""
     try:
         conn.settimeout(60)         # the receiver may still be writing the last buffers to a slow disk
@@ -1115,6 +1260,7 @@ def _recv_stream(sock, dest, pre=None):
     total = sum(f["size"] for f in listing)
     ws.end_status()
     bar, got = ws.Bar("Receiving", total), 0
+    buf = memoryview(bytearray(CHUNK))      # reused for every read: no new allocation per block
     for f in listing:
         target = ws.unique_path(dest, ws.safe_rel(f["name"]) or "file")
         part = target.with_name(target.name + ".part")
@@ -1122,15 +1268,15 @@ def _recv_stream(sock, dest, pre=None):
             with open(part, "wb") as out:
                 left = f["size"]
                 while left > 0:
-                    chunk = sock.recv(min(1 << 20, left))
+                    count = sock.recv_into(buf, min(CHUNK, left))
                     if mine():
                         _drain(sock)
                         raise ws.Cancelled()
-                    if not chunk:
+                    if not count:
                         raise PeerClosed("A file arrived incomplete.")
-                    out.write(chunk)
-                    left -= len(chunk)
-                    got += len(chunk)
+                    out.write(buf[:count])
+                    left -= count
+                    got += count
                     bar.update(got)
             part.rename(target)
         except BaseException:
@@ -1198,7 +1344,8 @@ def serve_files(link, files, total, peer_name, cancel=None, on_connect=None):
         conn.close()
 
 
-def tcp_connect(hosts, port, timeout=30, cancel=None):
+def tcp_connect(hosts, port, timeout=30, cancel=None, pace=(0.4, 2.0)):
+    """pace = (pause between rounds, how long one attempt may take)."""
     hosts = [hosts] if isinstance(hosts, str) else hosts
     end = time.time() + timeout
     while time.time() < end:
@@ -1207,7 +1354,7 @@ def tcp_connect(hosts, port, timeout=30, cancel=None):
         for h in hosts:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                s.settimeout(2)
+                s.settimeout(pace[1])
                 s.connect((h, port))
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s.settimeout(30)
@@ -1215,7 +1362,7 @@ def tcp_connect(hosts, port, timeout=30, cancel=None):
                 return s
             except OSError:
                 s.close()
-        time.sleep(0.4)
+        time.sleep(pace[0])
     raise ws.ShareError(f"Joined the network but couldn't reach the other device (tried {', '.join(hosts)} port {port}). "
                         "See Details for the network addresses.")
 
@@ -1228,17 +1375,35 @@ def receive_files(sock, token, dest, pre=None):
 # ==========================================================================
 # finding the other device's network and joining it WITHOUT slowing it down
 # ==========================================================================
+def _scan_for(iface, ssid):
+    """[(name, MHz)] like ws.wifi_scan, but asks for this one network BY NAME (a directed scan): much quicker than
+    listening for every network on every channel. Where NetworkManager doesn't know that option, the ordinary scan runs."""
+    r = ws.run(["nmcli", "device", "wifi", "rescan", "ifname", iface, "ssid", ssid])
+    said = ((r.stderr or "") + (r.stdout or "")).lower()
+    if r.returncode != 0 and "not allowed" not in said and "immediately" not in said:
+        ws.run(["nmcli", "device", "wifi", "rescan", "ifname", iface])
+    text = ws.run(["nmcli", "-t", "-f", "SSID,FREQ", "device", "wifi", "list", "ifname", iface,
+                   "--rescan", "no"]).stdout      # read what the directed scan found; never wait for a full one
+    found = []
+    for line in text.splitlines():
+        name, _, freq = line.rpartition(":")
+        m = re.match(r"\s*(\d+)", freq)
+        found.append((ws.nm_unescape(name), int(m.group(1)) if m else None))
+    return found
+
+
 def find_network(ssid, timeout, cancel=None):
     """Look for the other device's network; returns its frequency (MHz), or None if the scan never listed it.
     None is not an error: joining then probes for the network directly (see join_fast)."""
-    end = time.time() + timeout
+    began = time.time()
+    end = began + timeout
     while time.time() < end:
         if cancel is not None and cancel.is_set():
             raise Declined()
         for iface, _ in ws.wifi_devices():
-            for name, freq in ws.wifi_scan(iface):        # rescan + list: works on every NetworkManager
+            for name, freq in _scan_for(iface, ssid):
                 if name == ssid:
-                    ws.dbg(f"network {ssid} seen on {freq} MHz")
+                    ws.dbg(f"timing: network {ssid} seen on {freq} MHz after {time.time() - began:.1f}s")
                     return freq
         time.sleep(0.2)
     ws.dbg(f"network {ssid} not in the scan list after {timeout:.0f}s - will join by probing for it")
@@ -1253,7 +1418,7 @@ def can_virtual():
     (running as root, or sudo without a password) - otherwise the window would stop and ask for a password
     in the middle of every transfer, which is slower than pausing the WiFi for a few seconds."""
     if "ok" not in _PRIV:
-        ok = os.geteuid() == 0 or bool(load_cfg().get("allow_wifi_prompt"))
+        ok = os.geteuid() == 0 or bool(load_cfg().get("allow_wifi_prompt")) or ws.admin.installed()
         if not ok and shutil.which("sudo"):
             try:
                 ok = ws.run(["sudo", "-n", "true"]).returncode == 0
@@ -1287,7 +1452,7 @@ def link_report(iface, scan_freq=None):
     return "" if not f else (" over 5 GHz" if f >= 5000 else " over 2.4 GHz")
 
 
-def join_fast(caps, ssid, psk, join_ip, dhcp, freq, cancel=None, timeout=45):
+def join_fast(caps, ssid, psk, join_ip, dhcp, freq, cancel=None, timeout=45, stage_only=False):
     """Join the other device's network at full speed.
     Same channel + free admin rights (or a second adapter): a second virtual interface, WiFi stays connected.
     Otherwise the normal WiFi is paused for the transfer and restored afterwards (fast, no password)."""
@@ -1299,7 +1464,20 @@ def join_fast(caps, ssid, psk, join_ip, dhcp, freq, cancel=None, timeout=45):
     t0 = time.time()
     tmp = TempLinkX(use, allow_pause=True)
     ws.dbg(f"join: mode={c['mode']} home channel={c['freq']} target={freq} pause-home-wifi={differs}")
+    if stage_only:                    # prepare only; finish_join() switches over once the person has said yes
+        tmp.stage(ssid, psk, join_ip, dhcp=dhcp, ap_freq=freq, hidden=not freq)
+        ws.dbg(f"timing: connection prepared in {time.time() - t0:.1f}s (WiFi not touched yet)")
+        return tmp
     tmp.join(ssid, psk, join_ip, dhcp=dhcp, ap_freq=freq, cancel=cancel, timeout=timeout, hidden=not freq)
+    ws.dbg(f"timing: joined in {time.time() - t0:.1f}s")
+    tmp.band = link_report(tmp.iface, freq)
+    return tmp
+
+
+def finish_join(tmp, ssid, freq, cancel=None, timeout=45):
+    """The second half of join_fast(stage_only=True)."""
+    t0 = time.time()
+    tmp.activate(ssid, timeout=timeout, cancel=cancel)
     ws.dbg(f"timing: joined in {time.time() - t0:.1f}s")
     tmp.band = link_report(tmp.iface, freq)
     return tmp
@@ -1309,16 +1487,16 @@ def reach(tmp, info, cancel=None, timeout=30):
     """TCP connection to the other device. With a fixed address we connect at once (no DHCP wait); if that
     doesn't work (a phone with another subnet) we fall back to asking for an address."""
     t0 = time.time()
-    hosts = host_candidates(tmp.iface, info["host_ip"])
     if info.get("static"):
-        try:
-            s = tcp_connect(hosts, info["port"], timeout=4, cancel=cancel)
+        try:   # no lookups first (each is a program to start): knock on the usual door at once, and keep knocking fast
+            s = tcp_connect([info["host_ip"]], info["port"], timeout=2.5, cancel=cancel, pace=(0.1, 1.0))
             ws.dbg(f"timing: connected in {time.time() - t0:.1f}s")
             return s
         except ws.ShareError as e:
-            ws.dbg(f"fixed address didn't work ({e}); trying DHCP")
-            if tmp.use_dhcp():
-                hosts = host_candidates(tmp.iface, info["host_ip"])
+            ws.dbg(f"fixed address didn't work ({e}); asking the phone for an address instead")
+            _STATIC["bad"] = True                  # this phone doesn't use the usual range: ask from now on
+            tmp.use_dhcp()
+    hosts = host_candidates(tmp.iface, info["host_ip"])
     s = tcp_connect(hosts, info["port"], timeout=timeout, cancel=cancel)
     ws.dbg(f"timing: connected in {time.time() - t0:.1f}s")
     return s
@@ -1370,6 +1548,8 @@ def _receive_session(hit, recv_dir):
     quiet = threading.Event()         # set once data flows: no more Bluetooth polling
     presence = STATE.get("presence")
     paused = False
+    answer_t = pause_t = None
+    t_accept = connected_after = None
     sock_holder = {}
     phone = hit.get("plat") in (P_ANDROID,) + JOINERS and hit.get("mac")
     joiner = hit.get("plat") in JOINERS        # a Mac can only join: THIS computer creates the network
@@ -1387,9 +1567,31 @@ def _receive_session(hit, recv_dir):
         if joiner:
             return
         try:
-            pre["freq"] = find_network(info["ssid"], 10, pre["cancel"])
+            if hit.get("freq"):
+                _HINTED[info["ssid"]] = pre["freq"] = hit["freq"]     # already up: no search needed
+            else:
+                pre["freq"] = find_network(info["ssid"], 10, pre["cancel"])
         except Exception as e:
             pre["err"] = e
+            return
+        # If joining can't disturb anything (an idle second adapter, or the same channel with admin rights already
+        # given) do it NOW, while the question is on screen: the seconds it takes then pass while the person decides,
+        # not after the click. If it would pause the home WiFi it waits for the answer, as before.
+        if pre["freq"] and not needs_pause(c, pre["freq"]) and not pre["cancel"].is_set():
+            try:
+                pre["tmp"] = join_fast(caps, info["ssid"], info["psk"], info["join_ip"], info["dhcp"], pre["freq"],
+                                       cancel=pre["cancel"])
+                ws.dbg("joined early, while the question was showing")
+            except Exception as e:
+                ws.dbg(f"early join didn't work ({e!r}); joining after Accept instead")
+        elif not pre["cancel"].is_set():
+            # Joining would take the normal WiFi off, so that waits for the answer. But PREPARING the connection
+            # disturbs nothing: do it now, so the click only has to switch over.
+            try:
+                pre["staged"] = join_fast(caps, info["ssid"], info["psk"], info["join_ip"], info["dhcp"], pre["freq"],
+                                          cancel=pre["cancel"], stage_only=True)
+            except Exception as e:
+                ws.dbg(f"couldn't prepare the connection early ({e!r}); doing it after Accept")
 
     def on_sender_cancel():
         if pre["cancelled"]:
@@ -1459,17 +1661,22 @@ def _receive_session(hit, recv_dir):
         if pre["cancelled"]:
             ws.out("The sender cancelled.")
             return "failed"
-        bt_t.join(12)
-        _answer_open(pre, hit, accepted)
+        # Tell the sender in the background: it learns of the connection from the connection itself, so the answer
+        # (a Bluetooth write) must not hold up the join. A "no" is still sent before we go.
+        answer_t = threading.Thread(target=lambda: (bt_t.join(12), _answer_open(pre, hit, accepted)), daemon=True)
+        answer_t.start()
         if not accepted:
+            answer_t.join(15)
             pre["cancel"].set()
             ws.out("Declined.")
             return "declined"
+        t_accept = time.time()
         ws.status("Receiving  connecting...")
         if presence:
-            presence.pause()      # silent radio: Wi-Fi gets all of it
-            paused = True
-        scan_t.join(15)
+            paused = True         # silent radio so Wi-Fi gets all of it; done alongside the join, not before it
+            pause_t = threading.Thread(target=presence.pause, daemon=True)
+            pause_t.start()
+        scan_t.join(50)           # normally it has found the network already; an early join is part of it
         if isinstance(pre["err"], (Declined, ws.Cancelled)):
             raise pre["err"]
         if pre["err"]:
@@ -1492,18 +1699,34 @@ def _receive_session(hit, recv_dir):
             finally:
                 tmp.close()
         else:
-            tmp = join_fast(caps, info["ssid"], info["psk"], info["join_ip"], info["dhcp"], pre["freq"],
-                            cancel=pre["cancel"])
+            tmp = pre.pop("tmp", None)        # joined while the question was showing: nothing left to wait for
+            if tmp is None:
+                staged = pre.pop("staged", None)   # prepared while it was showing: only the switch-over is left
+                if staged is not None:
+                    try:
+                        tmp = finish_join(staged, info["ssid"], pre["freq"], cancel=pre["cancel"])
+                    except (Declined, ws.Cancelled):
+                        staged.close()
+                        raise
+                    except Exception as e:
+                        staged.close()
+                        ws.dbg(f"switching over failed ({e!r}); joining from scratch")
+                if tmp is None:
+                    tmp = join_fast(caps, info["ssid"], info["psk"], info["join_ip"], info["dhcp"], pre["freq"],
+                                    cancel=pre["cancel"])
             try:
                 ws.status(f"Receiving  connected - contacting {hit['sender']}...")
                 with reach(tmp, info, pre["cancel"]) as sock:
                     sock_holder["sock"] = sock
+                    connected_after = time.time() - t_accept
+                    ws.dbg(f"timing: Accept -> connected to the sender in {connected_after:.1f}s")
                     quiet.set()      # from here the TCP connection itself tells us if the sender cancels
                     bt_quiet(pre.get("bt"))
                     summary, listing = receive_files(sock, info["token"], recv_dir, pre)
             finally:
                 tmp.close()
-        ws.out(f"Done. {summary}{getattr(tmp, 'band', '')}\nSaved in {recv_dir}")
+        took = f" (connected {connected_after:.1f}s after Accept)" if connected_after is not None else ""
+        ws.out(f"Done. {summary}{getattr(tmp, 'band', '')}{took}\nSaved in {recv_dir}")
         if ws.HOOKS.get("received"):
             ws.HOOKS["received"](str(recv_dir), listing)
         return "ok"
@@ -1530,8 +1753,20 @@ def _receive_session(hit, recv_dir):
         pre["cancel"].set()
         STATE["rx_cancel"] = None
         _CAPS["t"] = 0.0
+        scan_t.join(20)                         # an early join still running stops once `cancel` is set
+        for key in ("tmp", "staged"):           # joined or prepared early but never used (declined, cancelled, failed)
+            leftover = pre.pop(key, None)
+            if leftover is not None:
+                try:
+                    leftover.close()
+                except Exception as e:
+                    ws.dbg(f"closing the early connection: {e!r}")
+        if pause_t is not None:
+            pause_t.join(10)                    # never resume while the pause is still being done
         if paused and presence:
             presence.resume()
+        if answer_t is not None:
+            answer_t.join(5)
         if pre.get("cancel_writer"):
             pre["cancel_writer"].join(5)
         if pre.get("bt"):
@@ -1583,6 +1818,8 @@ def do_send_x(peer, files, name, total):
         raise ws.ShareError("Those files aren't there any more.")
     if len(files) > MAX_FILES:
         raise ws.ShareError(f"That's {len(files)} files; at most {MAX_FILES} can go at once. Zip the folder first.")
+    from .warm import WARM
+    warm = WARM.take(peer)             # first: for a phone this releases the adapter before anything looks at it
     tmp = adv = None
     stop, done = threading.Event(), threading.Event()
     decided, accepted_evt = threading.Event(), threading.Event()
@@ -1673,8 +1910,16 @@ def do_send_x(peer, files, name, total):
             ws.status(f"Sending  contacting {peer['name']}...")
             threading.Thread(target=talk, daemon=True).start()
             freq = find_network(link["ssid"], 8, stop)
+            staged = False
             if needs_pause(c, freq):
-                # joining now would take this computer's WiFi offline; wait until the receiver has accepted
+                # Joining now would take this computer's WiFi offline, so that waits until the receiver has accepted.
+                # PREPARING the connection disturbs nothing, so it is done now and only the switch-over is left.
+                try:
+                    tmp = join_fast(caps, link["ssid"], link["psk"], link["join_ip"], link["dhcp"], freq,
+                                    cancel=stop, timeout=60, stage_only=True)
+                    staged = True
+                except Exception as e:
+                    ws.dbg(f"couldn't prepare the connection early ({e!r}); doing it after the answer")
                 decided.wait(15)
                 if holder.get("gatt"):
                     ws.status(f"Sending  waiting for {peer['name']} to accept...")
@@ -1685,7 +1930,18 @@ def do_send_x(peer, files, name, total):
                         raise Declined()
                     if not accepted_evt.is_set():
                         raise ws.ShareError(f"{who} didn't answer.")
-            tmp = join_fast(caps, link["ssid"], link["psk"], link["join_ip"], link["dhcp"], freq, cancel=stop, timeout=60)
+            if staged:
+                try:
+                    tmp = finish_join(tmp, link["ssid"], freq, cancel=stop, timeout=60)
+                except (Declined, ws.Cancelled):
+                    raise
+                except Exception as e:
+                    ws.dbg(f"switching over failed ({e!r}); joining from scratch")
+                    tmp.close()
+                    tmp = None
+            if tmp is None or not staged:
+                tmp = join_fast(caps, link["ssid"], link["psk"], link["join_ip"], link["dhcp"], freq, cancel=stop,
+                                timeout=60)
             ws.status(f"Sending  connected - contacting {peer['name']}...")
             with reach(tmp, link, stop, timeout=ws.ACCEPT_TIMEOUT) as sock:
                 _client_handshake(sock, link["token"], wait=ws.ACCEPT_TIMEOUT)
@@ -1716,7 +1972,11 @@ def do_send_x(peer, files, name, total):
         else:
             # ---- PC -> PC: we create the network (same as the original program: same channel as our WiFi
             #      when possible, 5 GHz otherwise) and announce it with a Bluetooth broadcast
-            pause = ws.host_plan(caps)
+            freq = None
+            if warm:
+                seed, link = warm["seed"], warm["link"]          # known at once, even while still starting
+                freq = getattr(warm.get("tmp"), "host_freq", None)
+            pause = not warm and ws.host_plan(caps)
             what = ("Your WiFi hotspot will be switched off while sending (and back on afterwards)"
                     if c["base_type"] == "AP" else "This computer's WiFi will disconnect until the transfer finishes")
             if pause and not ws.confirm(f"\n{what}. Continue?", default=False):
@@ -1726,15 +1986,21 @@ def do_send_x(peer, files, name, total):
 
             def announce():
                 try:
-                    adv.start(wire_encode(T_OFFER, peer["rid"], seed, P_PC, name, five))
+                    adv.start(wire_encode(T_OFFER, peer["rid"], seed, P_PC, name, five, freq))
                 except Exception as e:
                     err.append(e)
 
             th = threading.Thread(target=announce, daemon=True)
             th.start()
-            tmp = TempLinkX(caps, allow_pause=pause)
-            tmp.host(link["ssid"], link["psk"], link["host_ip"], ports=[link["port"]],
-                     want5=five and peer.get("five", False))
+            if warm:
+                tmp = WARM.wait(warm, peer)
+                if not tmp:
+                    caps = ws.local_caps()
+                    pause = ws.host_plan(caps)
+            if not tmp:
+                tmp = TempLinkX(caps, allow_pause=pause)
+                tmp.host(link["ssid"], link["psk"], link["host_ip"], ports=[link["port"]],
+                         want5=five and peer.get("five", False))
             th.join(8)
             if err:
                 raise err[0]
@@ -1824,13 +2090,21 @@ ws.ble_scanner = BleListener          # used by the window for live device disco
 ws.load_cfg, ws.save_cfg, ws.my_name = load_cfg, save_cfg, my_name
 
 
-def cmd_gui_x(a=None):
+def open_window(paths=()):
+    """The one place a window is opened: Qt (takes drops directly), or Tk when Qt can't be loaded."""
     try:
-        from . import gui as slopdrop_gui
+        try:
+            from . import qt as window
+        except ImportError as e:
+            print(f"Qt window unavailable ({e}); run ./install.sh. Using the Tk window.", file=sys.stderr)
+            from . import gui as window
     except ImportError as e:
-        raise ws.ShareError("The window needs Tk (python3-tk).\n"
-                            "Install Tk with:  sudo apt install python3-tk\n(" + str(e) + ")")
-    slopdrop_gui.run()
+        raise ws.ShareError(f"The window needs Qt or Tk (run ./install.sh): {e}")
+    window.run(paths)
+
+
+def cmd_gui_x(a=None):
+    open_window()
 
 
 ws.cmd_gui = cmd_gui_x

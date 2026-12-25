@@ -136,13 +136,23 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { gravity = Gravity.CENTER_HORIZONTAL }
     }
 
-    private fun screen(content: LinearLayout) {
+    /** [footer] stays pinned under the scrolling part, so it can't be missed. */
+    private fun screen(content: LinearLayout, footer: View? = null) {
         body.removeAllViews()
         content.setPadding(dp(20), dp(24), dp(20), dp(20))
-        body.addView(ScrollView(this).apply {
+        val scroll = ScrollView(this).apply {
             isFillViewport = true
-            isVerticalScrollBarEnabled = false
+            // there's more below: keep the scroll bar on screen and fade out the edge
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(48))
             addView(content, FrameLayout.LayoutParams(MATCH, WRAP))
+        }
+        if (footer == null) body.addView(scroll) else body.addView(column().apply {
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            addView(footer)
         })
     }
 
@@ -306,6 +316,8 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------ SEND tab
+    private var scanBar: View? = null
+
     private fun sendScreen() {
         val col = column()
         heading(col, "Send", "Tap a device and pick files, or pick files first.")
@@ -347,7 +359,10 @@ class MainActivity : Activity() {
         val box = column()
         nearbyBox = box
         col.addView(box)
-        screen(col)
+        val scan = button("Scan for devices", true) { withPermissions { startScan() } }
+        val bar = column().apply { setPadding(dp(20), 0, dp(20), dp(12)); addView(scan) }
+        scanBar = bar                                   // renderNearby shows it only when there's something to scan for
+        screen(col, bar)
         refreshScan()
         ensureWarm()
     }
@@ -369,6 +384,7 @@ class MainActivity : Activity() {
     private fun renderNearby() {
         val box = nearbyBox ?: return
         box.removeAllViews()
+        scanBar?.visibility = if (peers.isEmpty() && !scanning) View.VISIBLE else View.GONE
         if (peers.isEmpty()) {
             box.addView(RadarView(this, pal).apply {
                 active = scanning
@@ -377,9 +393,6 @@ class MainActivity : Activity() {
                 }
             })
             box.addView(label(scanHint(), 14f, pal.sub, false, true).apply { setPadding(dp(12), dp(6), dp(12), dp(10)) })
-            if (!scanning) box.addView(button("Scan for devices", true) {
-                withPermissions { startScan() }
-            })
         } else {
             peers.values.forEach { (m, _) -> box.addView(deviceRow(m)) }
             if (scanning) box.addView(label("Searching…", 13f, pal.sub, false, true).apply { setPadding(0, dp(4), 0, dp(4)) })
@@ -444,7 +457,23 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * One device can appear under two ids (an older app version picks a new id on every start): drop the entry that has
+     * gone quiet when another one with the same name and type was heard after it. Two real devices that share a name
+     * both keep broadcasting, so both stay.
+     */
+    private fun dropSuperseded() {
+        val now = System.currentTimeMillis()
+        val gone = peers.entries.filter { (rid, v) ->
+            now - v.second > 2500 && peers.any { (other, w) ->
+                other != rid && w.first.name == v.first.name && w.first.plat == v.first.plat && w.second > v.second
+            }
+        }.map { it.key }
+        gone.forEach { peers.remove(it) }
+    }
+
     private fun renderNearbyIfChanged() {
+        dropSuperseded()
         val key = peers.keys.sorted().joinToString(",")
         if (key == peersKey) return
         peersKey = key
@@ -667,6 +696,7 @@ class MainActivity : Activity() {
         val col = column()
         heading(col, "Receive", "Tap the icon to start or stop receiving.")
         col.addView(nameChip())
+        col.addView(quickChip())
         recvHeadView = label("", 22f, pal.text, true, true).apply { setPadding(0, dp(4), 0, dp(2)) }
         col.addView(recvHeadView)
         val stage = FrameLayout(this)
@@ -756,6 +786,22 @@ class MainActivity : Activity() {
         setPadding(dp(16), dp(9), dp(16), dp(9))
         isClickable = true
         setOnClickListener { askName() }
+        layoutParams = lp(w = WRAP, bottom = 16)
+    }
+
+    /** Tap to turn "quick connect" on or off: join the sender's network while the question is showing. */
+    private fun quickChip() = TextView(this).apply {
+        text = "Quick connect:  " + if (prefs.earlyJoin) "On" else "Off"
+        textSize = 14f
+        setTextColor(pal.sub)
+        typeface = Typeface.DEFAULT_BOLD
+        background = round(pal.track, dp(30).toFloat())
+        setPadding(dp(16), dp(8), dp(16), dp(8))
+        isClickable = true
+        setOnClickListener {
+            prefs.earlyJoin = !prefs.earlyJoin
+            text = "Quick connect:  " + if (prefs.earlyJoin) "On" else "Off"
+        }
         layoutParams = lp(w = WRAP, bottom = 16)
     }
 

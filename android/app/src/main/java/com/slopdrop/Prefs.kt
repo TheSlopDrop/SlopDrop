@@ -12,6 +12,23 @@ class Prefs(ctx: Context) {
         get() = sp.getString("name", null)?.trim()?.takeIf { it.isNotEmpty() } ?: Wire.baseName()
         set(v) { sp.edit().putString("name", v.trim()).apply() }
 
+    /** Identifies this phone to senders. Kept between runs, so turning receiving off and on (or restarting the app)
+     *  doesn't list the same phone twice on the sender. */
+    val rid: String
+        get() = sp.getString("rid", null)?.takeIf { it.length == 8 }
+            ?: randomHex(4).also { sp.edit().putString("rid", it).apply() }
+
+    /** "Quick connect": start joining the sender's network while the "accept?" question is still showing, so the
+     *  connection is already there when you tap Accept. Nothing is received until you accept. */
+    var earlyJoin: Boolean
+        get() = sp.getBoolean("early_join", true)
+        set(v) { sp.edit().putBoolean("early_join", v).apply() }
+
+    /** Has joining the sender's Wi-Fi Direct group without Android's "Connect?" prompt ever worked on this phone? */
+    var directWorked: Boolean
+        get() = sp.getBoolean("direct_ok", false)
+        set(v) { sp.edit().putBoolean("direct_ok", v).apply() }
+
     /** Wi-Fi Direct band for the group this phone creates: 0 = automatic, 5 = 5 GHz, 2 = 2.4 GHz. */
     var band: Int
         get() = sp.getInt("band", 0)

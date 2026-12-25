@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- slopDrop icon, master artwork. Everything else (PNG sizes, the Mac icon) is generated from this by
+     linux/tools/make_icons.sh. The two arcs and the big dot share ONE centre, and that centre is the centre of
+     the icon (the Android launcher icon, android/.../drawable/ic_fg.xml, uses the same geometry on a 108 grid). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0A84FF"/>
+      <stop offset="1" stop-color="#1C66E3"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="229" ry="229" fill="url(#bg)"/>
+  <!-- logo on a 108 grid, centred on (54,54), scaled so the outer arc is 70 % of the icon wide -->
+  <g transform="translate(512 512) scale(12.155) translate(-54 -54)" fill="none" stroke-linecap="round">
+    <path d="M38.91,69.09 A21.34,21.34 0 1 1 69.09,69.09" stroke="#FFFFFF" stroke-width="2.72"/>
+    <path d="M34.11,73.89 A28.13,28.13 0 1 1 73.89,73.89" stroke="#FFFFFF" stroke-opacity="0.5" stroke-width="2.72"/>
+    <circle cx="54" cy="54" r="6.3" fill="#FFFFFF" stroke="none"/>
+    <circle cx="54" cy="70.49" r="2.72" fill="#FFFFFF" stroke="none"/>
+  </g>
+</svg>

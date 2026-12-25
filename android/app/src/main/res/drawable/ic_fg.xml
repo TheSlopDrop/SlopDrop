@@ -3,13 +3,15 @@
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
     <!-- slopDrop: two AirDrop arcs (open at the bottom), a big circle at their centre and a small one below it,
-         all on one vertical axis. Inside the adaptive-icon safe zone (66 dp circle). -->
+         all on one vertical axis. The arcs and the big circle share one centre, (54,54): the exact centre of the
+         icon, so they sit in the middle of the round launcher mask. Inside the adaptive-icon safe zone (66 dp circle).
+         Same geometry as linux/packaging/slopdrop.svg. -->
     <path android:strokeColor="#FFFFFF" android:strokeAlpha="1" android:strokeWidth="2.72"
         android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M38.91,73.21 A21.34,21.34 0 1 1 69.09,73.21" />
+        android:pathData="M38.91,69.09 A21.34,21.34 0 1 1 69.09,69.09" />
     <path android:strokeColor="#FFFFFF" android:strokeAlpha="0.5" android:strokeWidth="2.72"
         android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M34.11,78.01 A28.13,28.13 0 1 1 73.89,78.01" />
+        android:pathData="M34.11,73.89 A28.13,28.13 0 1 1 73.89,73.89" />
     <path android:fillColor="#FFFFFF"
-        android:pathData="M47.7,58.12 a6.3,6.3 0 1,0 12.61,0 a6.3,6.3 0 1,0 -12.61,0 Z M51.28,74.61 a2.72,2.72 0 1,0 5.43,0 a2.72,2.72 0 1,0 -5.43,0 Z" />
+        android:pathData="M47.7,54 a6.3,6.3 0 1,0 12.61,0 a6.3,6.3 0 1,0 -12.61,0 Z M51.28,70.49 a2.72,2.72 0 1,0 5.43,0 a2.72,2.72 0 1,0 -5.43,0 Z" />
 </vector>

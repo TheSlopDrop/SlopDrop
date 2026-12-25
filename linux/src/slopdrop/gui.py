@@ -13,9 +13,11 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
+from . import aa
 from . import core as ws
+from .setup_ui import SetupMixin
 
 LIGHT = dict(bg="#F2F2F7", card="#FFFFFF", text="#111111", sub="#6C6C70", line="#E5E5EA", track="#E5E5EA",
              pill="#FFFFFF", accent="#0A84FF", accent_hi="#3395FF", accent_lo="#0A6FDB", soft="#E3F0FF",
@@ -100,7 +102,11 @@ class Btn(tk.Canvas):
         if not self.enabled:
             fill, fg = p["track"], p["sub"]
         if fill:
-            rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=fill, outline="")   # full pill
+            self._img = aa.rrect(w - 2, h - 2, int(h / 2), fill)             # full pill, smooth edges
+            if self._img:
+                self.create_image(1, 1, image=self._img, anchor="nw")
+            else:
+                rrect(self, 1, 1, w - 1, h - 1, h / 2, fill=fill, outline="")
         self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.app.font(12, True))
 
 
@@ -124,7 +130,11 @@ class Card(tk.Canvas):
 
     def _bg(self, w, h):
         self.delete("bg")
-        rrect(self, 1, 1, w - 1, h - 1, 24, fill=self.app.p["card"], outline="", tags="bg")
+        self._img = aa.rrect(w - 2, h - 2, 24, self.app.p["card"])
+        if self._img:
+            self.create_image(1, 1, image=self._img, anchor="nw", tags="bg")
+        else:
+            rrect(self, 1, 1, w - 1, h - 1, 24, fill=self.app.p["card"], outline="", tags="bg")
         self.tag_lower("bg")
 
 
@@ -135,6 +145,7 @@ class Radar(tk.Canvas):
         super().__init__(master, width=size, height=size, highlightthickness=0, bd=0, bg=app.p["bg"],
                          cursor="hand2" if command else "")
         self.app, self.size, self.active, self.on, self.t, self._job = app, size, active, on, 0.0, None
+        self._img = None
         if command:
             self.bind("<Button-1>", lambda e: command())
         self.bind("<Destroy>", self._gone)
@@ -158,6 +169,14 @@ class Radar(tk.Canvas):
 
     def _draw(self):
         p, s = self.app.p, self.size
+        glyph = "#FFFFFF" if (self.on or p is LIGHT) else p["sub"]
+        spr = aa.radar(s, self.t, self.active, self.on, p["accent"], p["bg"], p["off"], glyph)
+        if spr:
+            if spr is not self._img:                # a still icon is not redrawn 22 times a second
+                self._img = spr
+                self.delete("all")
+                self.create_image(0, 0, image=spr, anchor="nw")
+            return
         self.delete("all")
         c, core = s / 2, s * 0.15
         if self.active and self.on:
@@ -194,15 +213,22 @@ class Ring(tk.Canvas):
         self.delete("all")
         w = s * 0.07
         box = (w, w, s - w, s - w)
-        self.create_oval(*box, outline=p["track"], width=w)
         col = p["green"] if self.state == 1 else p["red"] if self.state == 2 else p["accent"]
-        if self.state in (1, 2):
-            self.create_oval(*box, outline=col, width=w)
-        elif self.progress > 0.003:
-            self.create_arc(*box, start=90, extent=-359.9 * self.progress, style="arc", outline=col, width=w)
+        steps = 0 if self.state in (1, 2) else int(self.progress * 1000)
+        self._img = aa.ring(s, steps, self.state, p["track"], col)
+        if self._img:                               # smooth ring (and tick) from the drawing module
+            self.create_image(0, 0, image=self._img, anchor="nw")
+        else:
+            self.create_oval(*box, outline=p["track"], width=w)
+            if self.state in (1, 2):
+                self.create_oval(*box, outline=col, width=w)
+            elif self.progress > 0.003:
+                self.create_arc(*box, start=90, extent=-359.9 * self.progress, style="arc", outline=col, width=w)
+            if self.state == 1:
+                self.create_line(s * .31, s * .52, s * .45, s * .65, s * .70, s * .37, fill=col, width=w * 1.1,
+                                 capstyle="round", joinstyle="round")
         if self.state == 1:
-            self.create_line(s * .31, s * .52, s * .45, s * .65, s * .70, s * .37, fill=col, width=w * 1.1,
-                             capstyle="round", joinstyle="round")
+            pass
         elif self.state == 2:
             self.create_text(s / 2, s / 2, text="!", fill=col, font=self.app.font(int(s * 0.22), True))
         else:
@@ -230,12 +256,21 @@ class Seg(tk.Canvas):
     def draw(self):
         p = self.app.p
         self.delete("all")
-        rrect(self, 0, 0, self.w, self.h, self.h / 2, fill=p["track"], outline="")
+        self._imgs = [aa.rrect(self.w, self.h, int(self.h / 2), p["track"])]
+        if self._imgs[0]:
+            self.create_image(0, 0, image=self._imgs[0], anchor="nw")
+        else:
+            rrect(self, 0, 0, self.w, self.h, self.h / 2, fill=p["track"], outline="")
         seg = (self.w - 6) / len(self.labels)
         for i, name in enumerate(self.labels):
             x1 = 3 + i * seg
             if i == self.sel:
-                rrect(self, x1, 3, x1 + seg, self.h - 3, (self.h - 6) / 2, fill=p["pill"], outline="")
+                pill = aa.rrect(int(round(seg)), self.h - 6, int((self.h - 6) / 2), p["pill"])
+                if pill:
+                    self._imgs.append(pill)
+                    self.create_image(int(round(x1)), 3, image=pill, anchor="nw")
+                else:
+                    rrect(self, x1, 3, x1 + seg, self.h - 3, (self.h - 6) / 2, fill=p["pill"], outline="")
             self.create_text(x1 + seg / 2, self.h / 2, text=name, fill=p["text"] if i == self.sel else p["sub"],
                              font=self.app.font(11, True))
 
@@ -259,8 +294,14 @@ class Row(tk.Canvas):
         w = self.winfo_width()
         if w < 4:
             return
-        rrect(self, 1, 1, w - 1, 71, 36, fill=p["hover"] if self.hover else p["card"], outline="")
-        self.create_oval(18, 14, 62, 58, fill=p["accent"], outline="")
+        bg_color = p["hover"] if self.hover else p["card"]
+        self._imgs = [aa.rrect(w - 2, 70, 35, bg_color), aa.disc(44, p["accent"])]
+        if self._imgs[0] and self._imgs[1]:
+            self.create_image(1, 1, image=self._imgs[0], anchor="nw")
+            self.create_image(18, 14, image=self._imgs[1], anchor="nw")
+        else:
+            rrect(self, 1, 1, w - 1, 71, 36, fill=bg_color, outline="")
+            self.create_oval(18, 14, 62, 58, fill=p["accent"], outline="")
         self.create_text(40, 36, text=self.initial, fill="#FFFFFF", font=self.app.font(14, True))
         self.create_text(80, 26, text=short(self.title, 28), anchor="w", fill=p["text"], font=self.app.font(12, True))
         self.create_text(80, 47, text=self.sub, anchor="w", fill=p["sub"], font=self.app.font(10))
@@ -269,6 +310,11 @@ class Row(tk.Canvas):
 
 def icon_circle(master, app, size, fill, bg, draw):
     cv = tk.Canvas(master, width=size, height=size, highlightthickness=0, bd=0, bg=bg)
+    spr = aa.arrow_icon(size, fill, draw.color, draw.direction) if hasattr(draw, "direction") else None
+    if spr:                                         # smooth version
+        cv._img = spr
+        cv.create_image(0, 0, image=spr, anchor="nw")
+        return cv
     cv.create_oval(0, 0, size - 1, size - 1, fill=fill, outline="")
     draw(cv, size)
     return cv
@@ -281,16 +327,17 @@ def arrow(direction, color):
         cv.create_line(c, c - sign * k * 1.6, c, c + sign * k * 1.6, fill=color, width=4, capstyle="round")
         cv.create_line(c - k * 1.1, c + sign * k * 0.5, c, c + sign * k * 1.7, c + k * 1.1, c + sign * k * 0.5,
                        fill=color, width=4, capstyle="round", joinstyle="round")
+    draw.color, draw.direction = color, direction
     return draw
 
 
 # ==========================================================================
 # the app
 # ==========================================================================
-class ModernApp:
+class ModernApp(SetupMixin):
     def __init__(self, paths=()):
         try:
-            self.root = tk.Tk()
+            self.root = tk.Tk(baseName="slopdrop", className="Slopdrop")   # WM_CLASS: how the dock finds our icon
         except tk.TclError as e:
             raise ws.ShareError(f"Couldn't open a window ({e}). Use `send` and `receive` in the terminal instead.")
         self.p = DARK if system_is_dark() else LIGHT
@@ -298,6 +345,7 @@ class ModernApp:
         self.fam = next((f for f in ("SF Pro Text", "Inter", "Segoe UI", "Ubuntu", "Cantarell", "Noto Sans",
                                       "DejaVu Sans") if f in fams), tkfont.nametofont("TkDefaultFont").actual("family"))
         self.root.title("slopDrop")
+        self._set_icon()
         self.root.geometry("460x740")
         self.root.minsize(420, 640)
         self.root.configure(bg=self.p["bg"])
@@ -307,6 +355,8 @@ class ModernApp:
         self.dnd = self.enable_drop()
         self.wayland, self.drop_proc = bool(os.environ.get("WAYLAND_DISPLAY")), None
         self.root.after(600, self.check_system)
+        self.root.after(900, self.check_admin_setup)
+        self.root.after(2500, self.offer_share_menu)
         self.worker = None
         # receiver start/stop run one after another on a single thread, so quick toggling can't cross them over
         self.rx_ops, self.rx_gen, self.rx_live = queue.Queue(), 0, None
@@ -393,6 +443,17 @@ class ModernApp:
         if thread and thread.is_alive():
             import ctypes
             ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+
+    def _set_icon(self):
+        """Several sizes, so the window manager picks the sharpest one for the title bar, switcher and dock."""
+        try:
+            folder = Path(__file__).with_name("assets")
+            self._icons = [tk.PhotoImage(file=str(folder / f"icon-{n}.png")) for n in (256, 64, 32, 16)
+                           if (folder / f"icon-{n}.png").exists()]
+            if self._icons:
+                self.root.iconphoto(True, *self._icons)
+        except tk.TclError as e:
+            ws.dbg(f"window icon: {e}")
 
     def font(self, size, bold=False):
         return (self.fam, size, "bold") if bold else (self.fam, size)
@@ -533,28 +594,26 @@ class ModernApp:
         except Exception:
             return False
 
-    def check_system(self):
-        """The Wi-Fi and Bluetooth tools can't live inside an AppImage: offer to install what's missing."""
-        missing = [c for c in ("nmcli", "bluetoothctl", "busctl", "iw", "ip") if not shutil.which(c)]
-        if not (shutil.which("zenity") or shutil.which("kdialog")):
-            missing.append("zenity")
-        if not missing or not shutil.which("pkexec"):
-            return
-        managers = {"apt-get": (["install", "-y"], ["network-manager", "bluez", "systemd", "iw", "iproute2", "dnsmasq-base", "zenity"]),
-                    "dnf": (["install", "-y"], ["NetworkManager", "bluez", "systemd", "iw", "iproute", "dnsmasq", "zenity"]),
-                    "pacman": (["-S", "--needed", "--noconfirm"], ["networkmanager", "bluez", "bluez-utils", "iw", "iproute2", "dnsmasq", "zenity"])}
-        for tool, (args, packages) in managers.items():
-            if shutil.which(tool):
-                break
-        else:
-            return
-        if not messagebox.askyesno("slopDrop setup", f"Missing on this computer: {', '.join(missing)}.\nInstall now? You'll be asked for your password."):
-            return
-
-        def work():
-            ok = subprocess.run(["pkexec", shutil.which(tool), *args, *packages]).returncode == 0
-            self.root.after(0, lambda: self.lbl_toast("Setup finished." if ok else "Setup failed. Run 'slopdrop doctor' for details."))
-        threading.Thread(target=work, daemon=True).start()
+    def offer_share_menu(self):
+        """Once: offer to add "Share with slopDrop" to the file manager's right-click menu. Afterwards, quietly keep the
+        launcher it uses pointing at this copy of the app (an AppImage that was moved)."""
+        from . import integrate
+        try:
+            if integrate.refresh_launcher() or ws.load_cfg().get("share_menu_asked") or self.in_transfer:
+                return
+            managers = integrate.found()
+            have = integrate.installed()
+            if not managers or all(have[m] for m in managers):
+                return
+            ws.save_cfg({"share_menu_asked": True})                 # ask only once; `slopdrop integrate` does it later
+            names = ", ".join(integrate.NAMES[m] for m in managers)
+            if not self.ask_yes("slopDrop", f"Add \"Share with slopDrop\" to the right-click menu of {names}?\n\n"
+                                                    "Then you can right-click any file or folder and send it from there."):
+                return
+            done = integrate.install(managers)
+            self.lbl_toast("Added to the right-click menu." + (" Restart your file manager to see it." if done else ""))
+        except Exception as e:                                       # never let a menu problem get in the way of the app
+            ws.dbg(f"share menu: {e!r}")
 
     def remove_selected(self, box):
         gone = set(box.curselection())
@@ -592,26 +651,34 @@ class ModernApp:
         self.send_after_pick = None
         self.pick(folder=True)
 
-    def pick(self, folder):
-        """Use the desktop's own file picker (GNOME or KDE); Tk's built-in one is the last resort."""
-        if self.picking:
-            return
-        title = "Choose folders to send" if folder else "Choose files to send"
+    def pick_cmd(self, title, folder, multiple, start=None):
+        """The command for the desktop's own file/folder dialog (zenity on GNOME, kdialog on KDE), or None if there is
+        neither. These look like every other app on the desktop; Tk's built-in dialogs look like 1995."""
         zenity, kdialog = shutil.which("zenity"), shutil.which("kdialog")
         kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "")
+        if start:                                   # open inside the nearest folder that exists
+            where = Path(start)
+            while not where.is_dir() and where != where.parent:
+                where = where.parent
+            start = str(where)
         if kdialog and (kde or not zenity):
-            cmd = [kdialog, "--title", title, "--multiple", "--separate-output",
-                   "--getexistingdirectory" if folder else "--getopenfilename", str(Path.home())]
-        elif zenity:
-            cmd = [zenity, "--file-selection", "--multiple", "--separator=\n", f"--title={title}"]
-            cmd += ["--directory"] if folder else []
-        else:
+            cmd = [kdialog, "--title", title]
+            if multiple:
+                cmd += ["--multiple", "--separate-output"]
+            return cmd + ["--getexistingdirectory" if folder else "--getopenfilename", start or str(Path.home())]
+        if zenity:
+            cmd = [zenity, "--file-selection", f"--title={title}"]
+            if multiple:
+                cmd += ["--multiple", "--separator=\n"]
             if folder:
-                chosen = [filedialog.askdirectory(title=title)]
-            else:
-                chosen = filedialog.askopenfilenames(title=title)
-            self.picked([x for x in chosen if x])
-            return
+                cmd += ["--directory"]
+            if start:
+                cmd += [f"--filename={start.rstrip('/')}/"]
+            return cmd
+        return None
+
+    def run_picker(self, cmd, done):
+        """Run a dialog without freezing the window; done(list of chosen paths) is called here afterwards."""
         self.picking = True
 
         def work():
@@ -621,8 +688,20 @@ class ModernApp:
             except OSError as e:
                 ws.dbg(f"file picker: {e}")
             finally:
-                self.post(self.picked, out.splitlines())    # always, or the picker would stay "open" for ever
+                self.post(done, [x for x in out.splitlines() if x])   # always, or the picker would stay "open" for ever
         threading.Thread(target=work, daemon=True).start()
+
+    def pick(self, folder):
+        """Use the desktop's own file picker; Tk's built-in one is the last resort."""
+        if self.picking:
+            return
+        title = "Choose folders to send" if folder else "Choose files to send"
+        cmd = self.pick_cmd(title, folder, True)
+        if cmd:
+            self.run_picker(cmd, self.picked)
+            return
+        chosen = [filedialog.askdirectory(title=title)] if folder else filedialog.askopenfilenames(title=title)
+        self.picked([x for x in chosen if x])
 
     def picked(self, chosen):
         self.picking = False
@@ -666,6 +745,10 @@ class ModernApp:
         self.render_nearby()
 
         def work():
+            problem = ws.bt_problem()
+            if problem:                         # say so, instead of searching and finding nothing
+                self.post(self._bt_off, gen, problem)
+                return
             try:
                 sc = ws.ble_scanner()
                 sc.start()
@@ -682,6 +765,43 @@ class ModernApp:
             self.post(self._poll_scan, gen)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def scan_again(self):
+        self.bt_asked = False
+        self.start_scan()
+
+    def _bt_off(self, gen, problem):
+        if gen != self.scan_gen:
+            return
+        message, fixable, command = problem
+        help_text = message + (f"\nRun:  {command}" if command else "")
+        self._scan_failed(gen, help_text)
+        if getattr(self, "bt_asked", False):
+            return
+        self.bt_asked = True
+        if not fixable:
+            self.dialog("Bluetooth is needed", help_text)
+        elif self.ask_yes("Bluetooth is needed", f"{message}\nTurn it on now?"):
+            gen = self.scan_gen
+
+            def turn_on():
+                ws.bt_power_on()
+                for _ in range(5):              # the adapter takes a moment to appear after unblocking
+                    if not ws.bt_problem() or ws.bt_power_on():
+                        break
+                    time.sleep(0.5)
+                self.post(after)
+
+            def after():
+                if gen != self.scan_gen:
+                    return
+                if ws.bt_problem():
+                    self.dialog("Bluetooth is still off", f"Turn it on in your system settings, or run:\n\n{command}",
+                                           parent=self.root)
+                else:
+                    self.start_scan()
+
+            threading.Thread(target=turn_on, daemon=True).start()
 
     def stop_scan(self):
         self.scan_gen += 1
@@ -730,7 +850,7 @@ class ModernApp:
                                     if self.scanning else "No devices found.")
             self.lbl(fr, msg, 10, color=p["sub"], justify="center", wrap=360).pack(fill="x", pady=(4, 10))
             if not self.scanning:
-                Btn(fr, self, "Scan again", self.start_scan, "primary").pack(fill="x")
+                Btn(fr, self, "Scan again", self.scan_again, "primary").pack(fill="x")
 
     # ---------------------------------------------------------------- sending
     def send_to(self, peer):
@@ -1004,6 +1124,10 @@ class ModernApp:
             if gen != self.rx_gen:
                 return                  # switched off again before we got here
             try:
+                ws.bt_power_on()
+                problem = ws.bt_problem()
+                if problem:
+                    raise ws.ShareError(problem[0] + (f" Run: {problem[2]}" if problem[2] else ""))
                 rx = ws.Receiver(self.name, lambda: self.recv_dir)
                 rx.start()
             except ws.ShareError as e:
@@ -1034,11 +1158,27 @@ class ModernApp:
         self.rx_ops.put(self._rx_off)
 
     def change_folder(self, folder_label):
-        d = filedialog.askdirectory(title="Save received files in\u2026", initialdir=str(self.recv_dir))
-        if d:
-            self.recv_dir = Path(d)
-            ws.save_cfg({"dir": d})
+        """Choose where received files go: the same desktop dialog as "Choose files", starting in the current folder."""
+        if self.picking:
+            return
+        title = "Save received files in\u2026"
+        cmd = self.pick_cmd(title, True, False, str(self.recv_dir))
+        if cmd:
+            self.run_picker(cmd, lambda chosen: self._folder_chosen(folder_label, chosen))
+        else:
+            d = filedialog.askdirectory(title=title, initialdir=str(self.recv_dir))
+            self._folder_chosen(folder_label, [d] if d else [])
+
+    def _folder_chosen(self, folder_label, chosen):
+        self.picking = False
+        if not chosen:
+            return
+        self.recv_dir = Path(chosen[0])
+        ws.save_cfg({"dir": chosen[0]})
+        try:
             folder_label.configure(text=short(str(self.recv_dir), 34))
+        except tk.TclError:
+            pass                                    # the screen was redrawn while the dialog was open
 
     def open_folder(self):
         if self.last_folder:

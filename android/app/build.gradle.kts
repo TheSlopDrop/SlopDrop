@@ -25,7 +25,7 @@ android {
         // Updating in place needs two things: the SAME signing key (below) and a HIGHER versionCode than the installed app.
         // The code is the build time in minutes, so every new build is automatically "newer" and installs over the old one.
         versionCode = (System.currentTimeMillis() / 60000L).toInt()
-        versionName = "14.2"
+        versionName = "17.6"
     }
     signingConfigs {
         // YOUR OWN signing key, kept outside the project (see README: "Your own signing key"). Without it the app is

@@ -33,8 +33,10 @@ object Wire {
     const val PC = 2
     const val MAC = 4   // Mac: can only JOIN a network, so the phone creates it
     private const val F5 = 0x10
+    private const val FREV = 0x20   // offer from a sender behind a VPN / firewall: "I will connect to you"
 
-    class Msg(val type: Int, val rid: String, val salt: String, val plat: Int, val five: Boolean, val name: String) {
+    class Msg(val type: Int, val rid: String, val salt: String, val plat: Int, val five: Boolean, val name: String,
+              val reverse: Boolean = false) {
         var mac: String = ""   // Bluetooth address it was heard from (needed to connect)
     }
 
@@ -57,11 +59,11 @@ object Wire {
         return sb.toString().toByteArray(Charsets.UTF_8)
     }
 
-    fun encode(type: Int, rid: String, salt: String?, plat: Int, five: Boolean, name: String): ByteArray {
+    fun encode(type: Int, rid: String, salt: String?, plat: Int, five: Boolean, name: String, reverse: Boolean = false): ByteArray {
         val o = ByteArrayOutputStream()
         o.write(0x57); o.write(type); o.write(unhex(rid))
         if (type == OFFER) o.write(unhex(salt ?: "000000000000"))
-        o.write(plat or (if (five) F5 else 0))
+        o.write(plat or (if (five) F5 else 0) or (if (reverse) FREV else 0))
         o.write(fit(name, if (type == RECEIVER) 16 else 10))
         return o.toByteArray()
     }
@@ -79,7 +81,7 @@ object Wire {
             else -> return null
         }
         val name = String(b, nameOff, b.size - nameOff, Charsets.UTF_8).filter { !it.isISOControl() }.trim()
-        return Msg(type, rid, salt, pb and 0x0F, (pb and F5) != 0, name.ifEmpty { "Device" })
+        return Msg(type, rid, salt, pb and 0x0F, (pb and F5) != 0, name.ifEmpty { "Device" }, (pb and FREV) != 0)
     }
 
     /** A Mac receiver: it can't send manufacturer data, so it advertises our GATT service UUID + local name

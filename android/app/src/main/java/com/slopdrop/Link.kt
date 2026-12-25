@@ -165,6 +165,8 @@ class DirectJoin(private val ctx: Context) {
     @Volatile private var channel: WifiP2pManager.Channel? = null
     @Volatile private var cancelled = false
     @Volatile private var requested = false     // only then is there anything of ours to take down
+    /** Why the last join() failed, in a few words (shown to the person, and useful in a bug report). */
+    @Volatile var lastError = ""
 
     private fun act(block: (WifiP2pManager.ActionListener) -> Unit): Int {
         val latch = CountDownLatch(1)
@@ -185,13 +187,22 @@ class DirectJoin(private val ctx: Context) {
         return yes.get()
     }
 
-    fun join(ssid: String, psk: String): Boolean {
-        val m = mgr ?: return false
-        val ch = m.initialize(ctx, ctx.mainLooper, null) ?: return false
+    private fun why(code: Int) = when (code) {
+        WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct isn't supported here"
+        WifiP2pManager.BUSY -> "Wi-Fi Direct was busy"
+        WifiP2pManager.ERROR -> "Wi-Fi Direct reported an error"
+        -2 -> "no answer from Wi-Fi Direct"
+        else -> "Wi-Fi Direct refused (code $code)"
+    }
+
+    /** [attempts] tries: the sender's group can still be coming up when the person accepts very quickly, and the
+     *  first scan for it sometimes misses. */
+    fun join(ssid: String, psk: String, attempts: Int = 2): Boolean {
+        val m = mgr ?: run { lastError = "no Wi-Fi Direct"; return false }
+        val ch = m.initialize(ctx, ctx.mainLooper, null) ?: run { lastError = "no Wi-Fi Direct channel"; return false }
         channel = ch
         val cfg = WifiP2pConfig.Builder().setNetworkName(ssid).setPassphrase(psk).enablePersistentMode(false).build()
-        // two tries: the sender's group can still be coming up when the person accepts very quickly
-        for (attempt in 1..2) {
+        for (attempt in 1..attempts) {
             synchronized(Hotspot.LOCK) {        // not while a group of our own is still being removed
                 if (cancelled) return false
                 var r = act { m.connect(ch, cfg, it) }
@@ -200,17 +211,19 @@ class DirectJoin(private val ctx: Context) {
                     Thread.sleep(300)
                     r = act { m.connect(ch, cfg, it) }
                 }
-                if (r != -1) return false
+                if (r != -1) { lastError = why(r); return false }
                 requested = true
             }
-            val end = System.currentTimeMillis() + 4000
+            val end = System.currentTimeMillis() + 4500
             while (!cancelled && System.currentTimeMillis() < end) {
                 if (isClientOf(m, ch, ssid)) return true
                 Thread.sleep(100)
             }
             if (cancelled) return false
+            lastError = "the sender's network wasn't found"
             act { m.cancelConnect(ch, it) }
             act { m.removeGroup(ch, it) }
+            if (attempt < attempts) Thread.sleep(400)
         }
         return false
     }
